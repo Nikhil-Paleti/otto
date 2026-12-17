@@ -1,0 +1,49 @@
+// Calls to otto's API. Errors come back as {"error": {"code", "message"}}.
+import type { AppView, Config, Deploy, Line } from './types';
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: body === undefined ? {} : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: 'same-origin',
+  });
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    // A sign-in page or a proxy error: not JSON.
+  }
+  if (!res.ok) {
+    const message =
+      (data as { error?: { message?: string } } | null)?.error?.message ??
+      `otto answered ${res.status}`;
+    throw new ApiError(res.status, message);
+  }
+  return data as T;
+}
+
+export const api = {
+  config: () => call<Config>('GET', '/api/config'),
+  apps: () => call<AppView[]>('GET', '/api/apps'),
+  refresh: (app: string) => call<AppView>('POST', `/api/apps/${encodeURIComponent(app)}/refresh`),
+  deploy: (app: string, release: string) =>
+    call<{ id: number; kind: 'deploy' | 'rollback' }>(
+      'POST',
+      `/api/apps/${encodeURIComponent(app)}/deploy`,
+      { release },
+    ),
+  history: (limit = 30) => call<Deploy[]>('GET', `/api/deploys?limit=${limit}`),
+  deploy_log: (id: number, after: number) =>
+    call<{ deploy: Deploy; lines: Line[] }>('GET', `/api/deploys/${id}?after=${after}`),
+};
