@@ -1,0 +1,125 @@
+# Setting otto up on the server
+
+These are the one-time steps, done by hand over SSH. They need `sudo`.
+After them, deploys are a button on otto's page.
+
+Before you start:
+
+- slate (and later kite) already runs on the server, installed by hand once,
+  with its systemd service, its database and its Caddy site.
+- tessera and Caddy run there too.
+- The app's repository is public and has a release workflow, so GitHub
+  has a release like `main-90aac0b` with `slate-x86_64-linux-musl` and
+  `slate-x86_64-linux-musl.sha256` attached. otto lists nothing until then.
+
+Below, `otto.example.com` is the address you give otto. Use your own.
+
+## 1. DNS
+
+Add an `A` record (and `AAAA` if the server has IPv6) for `otto.example.com`
+pointing at the server, the same way slate's name points there.
+
+## 2. The otto user and the binary
+
+```sh
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin otto
+
+# The newest otto release, checked against its checksum.
+tag=main-xxxxxxx   # from https://github.com/Nikhil-Paleti/otto/releases
+cd /tmp
+curl -fLO https://github.com/Nikhil-Paleti/otto/releases/download/$tag/otto-x86_64-linux-musl
+curl -fLO https://github.com/Nikhil-Paleti/otto/releases/download/$tag/otto-x86_64-linux-musl.sha256
+sha256sum -c otto-x86_64-linux-musl.sha256
+sudo install -o root -g root -m 755 otto-x86_64-linux-musl /usr/local/bin/otto
+```
+
+## 3. The proxy secret
+
+Caddy sends it with every request, so only Caddy can talk to otto.
+
+```sh
+sudo install -d -m 700 /etc/otto
+openssl rand -hex 32 | sudo tee /etc/otto/proxy-secret >/dev/null
+sudo chmod 600 /etc/otto/proxy-secret
+```
+
+## 4. The install script and its sudoers rule
+
+From a checkout of this repository (or the raw files on GitHub):
+
+```sh
+sudo install -o root -g root -m 755 deploy/otto-install /usr/local/sbin/otto-install
+sudo install -o root -g root -m 440 deploy/otto.sudoers /etc/sudoers.d/otto
+sudo visudo -c
+sudo -u otto sudo -n -l    # should list /usr/local/sbin/otto-install and nothing else
+```
+
+Read `otto-install` first: it is the one thing otto can run as root. Check
+that its app table (the `case $app in` block) matches the server: each
+app's binary, service, database and `/healthz` port.
+
+## 5. The service
+
+```sh
+sudo install -m 644 deploy/otto.service /etc/systemd/system/otto.service
+sudo systemctl edit otto
+```
+
+In the editor, add your name exactly as tessera names you (the same value
+as slate's `SLATE_OWNER`), and where Sign out goes:
+
+```ini
+[Service]
+Environment=OTTO_OWNER=<you>
+Environment=OTTO_SIGN_OUT_URL=https://auth.example.com/logout?next=https://otto.example.com/
+```
+
+Then:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now otto
+systemctl status otto
+curl -s http://127.0.0.1:8003/healthz    # {"ok":true}
+```
+
+## 6. tessera
+
+Add `https://otto.example.com` to `TESSERA_APPS` in tessera's env file
+(comma-separated, next to slate's), then restart tessera:
+
+```sh
+sudo systemctl restart tessera
+```
+
+## 7. Caddy
+
+Add `OTTO_PROXY_SECRET=<the contents of /etc/otto/proxy-secret>` to the
+root-only env file Caddy loads (where `SLATE_PROXY_SECRET` is). Add the site
+from `deploy/Caddyfile` with your address, check it and restart Caddy
+(`admin off` means a reload is a restart):
+
+```sh
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl restart caddy
+```
+
+## 8. Try it
+
+Open `https://otto.example.com` on your phone and sign in with your passkey.
+Each app shows "Running: not known yet" until otto's first deploy of it,
+since the hand install left no record. Press Deploy on the newest release
+and watch the log. The page shows each step; if the new version doesn't
+come up, the script puts the old binary and database back by itself.
+
+Backups and logs are in `/var/lib/otto-install/<app>/backups` and
+`/var/lib/otto-install/logs` (the newest 5 backups per app are kept).
+
+## Adding an app later
+
+1. Install it by hand once, with its own user, service and Caddy site.
+2. Give its repository the release workflow (copy slate's).
+3. Add it to the `case $app in` block in `otto-install` and reinstall the
+   script (step 4).
+4. Add `name=owner/repo` to `OTTO_APPS` (`sudo systemctl edit otto`) and
+   restart otto.

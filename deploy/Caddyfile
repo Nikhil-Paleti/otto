@@ -1,0 +1,25 @@
+# otto behind tessera. Add this site to the server's Caddyfile, next to
+# slate's and kite's. The (tessera) snippet is the one already there (from
+# tessera's README); every app imports it.
+#
+# Every request to otto carries the proxy secret, so nothing but Caddy can
+# reach otto. Caddy reads it from its environment: add
+# OTTO_PROXY_SECRET=<the contents of /etc/otto/proxy-secret> to the env file
+# that caddy.service loads (root-only), the same file that holds slate's.
+#
+# tessera opens only sites listed in TESSERA_APPS, so add
+# https://otto.example.com there too.
+
+otto.example.com {
+	encode zstd gzip
+
+	handle {
+		import tessera
+		reverse_proxy 127.0.0.1:8003 {
+			header_up X-Otto-Proxy-Secret {$OTTO_PROXY_SECRET}
+			# tessera's cookie for this app, and any token: otto never needs them.
+			header_up Cookie "(^|;\s*)__Host-tessera_app=[^;]*(;\s*)?" "$1"
+			header_up -Authorization
+		}
+	}
+}
