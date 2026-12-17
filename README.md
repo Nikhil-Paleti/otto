@@ -1,0 +1,61 @@
+# otto
+
+**One button to deploy my apps.** otto is a small web page on my server.
+It lists each app (slate, kite) with the version the server runs and the
+newest release on GitHub, and a press of Deploy installs that release:
+download, check, back up, swap, restart, health check, and roll back by
+itself if the new version doesn't come up. There's a live log while it
+runs, a history afterwards, and Rollback to any recent release.
+
+One Rust binary and a SQLite file, behind Caddy and
+[tessera](https://github.com/Nikhil-Paleti/tessera)'s login, with a web
+app built on [mica](https://github.com/Nikhil-Paleti/mica).
+
+## How a deploy works
+
+1. Every app's repository builds a static x86_64 Linux binary on GitHub's
+   runners when a change lands on `main`, and publishes it as a release
+   tagged `main-<commit>` with a sha256 checksum beside it.
+2. otto asks GitHub for each app's releases every 10 minutes (and when you
+   press Check GitHub). It needs no token: the repositories are public.
+3. Deploy runs `sudo -n /usr/local/sbin/otto-install <app> <release>`.
+   That root-owned script ([deploy/otto-install](deploy/otto-install)) is
+   the only thing otto can do as root. It takes only an app it knows and a
+   `main-<commit>` tag, downloads that release from the app's own
+   repository, checks the checksum, then stops the app, backs up its binary
+   and database (with the WAL), swaps the binary, starts the app and waits
+   for `/healthz`. If anything after the stop fails, it puts the old binary
+   and database back. It runs as its own systemd unit, so it finishes even
+   if otto restarts.
+4. otto keeps every line the script prints and shows it live.
+
+Config, secrets, Caddy and anything a release needs changed by hand are
+never part of a deploy.
+
+## Setting it up
+
+[docs/setup.md](docs/setup.md): the one-time server steps.
+
+## Working on it
+
+You need Rust 1.85 or newer, and Node 22 or newer for the web app.
+
+```sh
+(cd web && npm ci && npm run build)
+cargo run -- --dev me --install "$PWD/scripts/fake-install.sh" --state-dir /tmp/otto-state
+```
+
+Then open http://127.0.0.1:8003. `--dev` skips login (debug builds only).
+`scripts/fake-install.sh` prints what a deploy would and changes nothing.
+
+Checks:
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+scripts/test-otto-install.sh   # the install script, against a pretend server
+(cd web && npm run check && npm test && npm run build)
+```
+
+## License
+
+AGPL-3.0-only.

@@ -1,0 +1,9 @@
+/target
+/otto
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+node_modules/
+/web/dist
