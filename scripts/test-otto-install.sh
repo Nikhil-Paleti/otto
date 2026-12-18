@@ -18,14 +18,20 @@ fake() {
 	chmod 755 "$root/fakebin/$1"
 }
 
-# systemd-run: run the command in this process, with the variable it sets.
+# systemd-run: run the command here, with the variable it sets. With
+# --wait it passes on the command's exit code; without, like the real one,
+# it says 0 once the unit has started (here: once it has finished, so the
+# checks can look at what it left).
 fake systemd-run <<'F'
 #!/bin/bash
+wait=0
 while [[ $1 == --* ]]; do
-	case $1 in --setenv=*) export "${1#--setenv=}" ;; esac
+	case $1 in --setenv=*) export "${1#--setenv=}" ;; --wait) wait=1 ;; esac
 	shift
 done
-exec "$@"
+if ((wait)); then exec "$@"; fi
+"$@" >/dev/null 2>&1 </dev/null
+exit 0
 F
 # systemctl: start "runs" the binary: one that says migrate changes the
 # database, one that says healthy answers /healthz.
@@ -68,6 +74,7 @@ F
 sed -e "s|^export PATH=|export PATH=$root/fakebin:|" \
 	-e "s|^STATE=.*|STATE=$root/state|" \
 	-e "s|^HEALTH_WAIT=.*|HEALTH_WAIT=2|" \
+	-e "s|^RUN_GROUP=.*|RUN_GROUP=$(id -gn)|" \
 	-e 's#^\[\[ \$EUID -eq 0 \]\] ||#: ||#' \
 	-e "s|-o root -g root ||" \
 	-e "s|/run/otto-install.lock|$root/lock|" \
@@ -145,7 +152,43 @@ check "refuses a release that isn't there" 12 slate main-4444444
 check "refuses a tag that isn't a release" 12 slate 'main-1111111;id'
 check "refuses an app it doesn't know" 12 tessera main-1111111
 check "refuses an app that isn't installed yet" 12 kite main-1111111
-check "refuses extra arguments" 12 slate main-1111111 extra
+check "knows otto, and refuses it here too" 12 otto main-1111111
+expect "because it isn't installed" 'grep -q "otto isn.t installed here yet" "$root/out"'
+check "refuses a run id that isn't one" 12 slate main-1111111 '../7-1'
+check "refuses extra arguments" 12 slate main-1111111 7-1 extra
+
+# For otto: a run id starts the install on its own and returns; the run's
+# folder gets the log and then result.json with the exit code.
+run="$root/state/runs/7-1700000000"
+result() { [[ $(cat "$run/result.json") == "{\"app\":\"slate\",\"release\":\"$1\",\"code\":$2,\"finished_at\":"* ]]; }
+check "starts a run and returns" 0 slate main-1111111 7-1700000000
+expect "it says which unit" 'grep -q "started otto-install-slate-" "$root/out"'
+expect "the run says it installed" 'result main-1111111 0'
+expect "the run has the whole log" 'grep -q "Done: slate runs main-1111111" "$run/log"'
+expect "otto's group can read the run, no one else" '[[ $(stat -c %a "$run") == 750 && $(stat -c %a "$run/log" "$run/result.json" | sort -u) == 640 ]]'
+expect "the new binary is in place" 'grep -q "new healthy" "$root/bin/slate"'
+
+check "a run that rolls back says so" 0 slate main-2222222 7-1700000000
+expect "the run says it rolled back" 'result main-2222222 10'
+expect "the old binary is back" 'grep -q "old healthy" "$root/bin/slate"'
+
+check "a run that's refused says so" 0 slate main-3333333 7-1700000000
+expect "the run says it was refused" 'result main-3333333 12'
+expect "the log says why" 'grep -q "checksum mismatch" "$run/log"'
+
+reset
+mkdir -p "$run"
+"$root/otto-install" slate main-1111111 7-1700000000 >"$root/out" 2>&1
+# shellcheck disable=SC2034 # read by expect below
+code=$?
+expect "refuses a run id that's been used" '[[ $code == 12 ]] && grep -q "already exists" "$root/out" && [[ ! -e $run/log ]]'
+
+reset
+mkdir -p "$root/state/runs"
+for i in $(seq 1 52); do mkdir "$root/state/runs/$i-$((1700000000 + i))"; done
+"$root/otto-install" slate main-1111111 99-1600000000 >/dev/null 2>&1
+expect "keeps the newest 50 runs and this one" \
+	'[[ $(ls "$root/state/runs" | wc -l) == 51 && -d $root/state/runs/99-1600000000 && ! -e $root/state/runs/2-1700000002 && -d $root/state/runs/3-1700000003 ]]'
 
 echo
 if ((failures)); then

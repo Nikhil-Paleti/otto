@@ -3,6 +3,14 @@
 # old version back by itself if the new one won't come up.
 #
 #   sudo otto-install <app> <release>      e.g.  sudo otto-install slate main-90aac0b
+#   sudo otto-install <app> <release> <run>
+#
+# With no <run>, it installs and prints as it goes, for a run by hand. otto
+# passes a <run> id: then it starts the install as its own systemd unit and
+# returns at once, and the unit writes its output to $STATE/runs/<run>/log
+# and, when it ends, $STATE/runs/<run>/result.json with its exit code. otto
+# reads that folder, so the install outlives otto, even when the app being
+# installed is otto itself.
 #
 # otto runs this through one sudoers rule (deploy/otto.sudoers). It is the
 # only thing otto can do as root, so it trusts nothing otto sends: it takes
@@ -15,7 +23,8 @@
 # /healthz. If any step after the stop fails, it puts the old binary and
 # database back and starts the app again.
 #
-# Exit codes, which otto shows:
+# Exit codes, which otto shows (with a <run>, the code is in result.json;
+# the command itself exits 0 once the unit has started, or 12):
 #   0   installed and healthy
 #   10  failed; the old version is back and healthy
 #   11  failed, and putting the old version back failed too: look now
@@ -38,6 +47,10 @@ STATE=/var/lib/otto-install
 KEEP=5
 # Seconds to wait for /healthz after a start.
 HEALTH_WAIT=30
+# The group that may read a run's folder: the user otto runs as.
+RUN_GROUP=otto
+# Run folders kept.
+KEEP_RUNS=50
 
 say() { printf '%s\n' "$*"; }
 step() { printf '==> %s\n' "$*"; }
@@ -47,10 +60,12 @@ refuse() {
 }
 
 [[ $EUID -eq 0 ]] || refuse "run me as root (otto runs me through sudo)"
-[[ $# -eq 2 ]] || refuse "usage: otto-install <app> <release>"
+[[ $# -eq 2 || $# -eq 3 ]] || refuse "usage: otto-install <app> <release> [<run>]"
 app=$1
 release=$2
+run=${3:-}
 [[ $release =~ ^main-[0-9a-f]{7,40}$ ]] || refuse "$release isn't a release tag (main-<commit>)"
+[[ -z $run || $run =~ ^[0-9]{1,19}-[0-9]{1,19}$ ]] || refuse "$run isn't a run id (<deploy>-<time>)"
 
 # The apps otto may deploy, and where each one lives. Nothing else can be
 # installed. Add an app here (and to OTTO_APPS) once it has done its first
@@ -70,40 +85,76 @@ kite)
 	db=/var/lib/kite/kite.db
 	health=http://127.0.0.1:8002/healthz
 	;;
+otto)
+	repo=Nikhil-Paleti/otto
+	bin=/usr/local/bin/otto
+	service=otto
+	db=/var/lib/otto/otto.db
+	health=http://127.0.0.1:8003/healthz
+	;;
 *) refuse "otto doesn't deploy $app" ;;
 esac
 asset="$app-x86_64-linux-musl"
 
-# otto runs in a sandbox and may restart; the install must outlive both. So
-# the first run starts the real work as its own systemd unit and passes its
-# output back. sudo clears the environment, so only this script sets
-# OTTO_INSTALL_INNER.
+# otto runs in a sandbox and may restart (it restarts on purpose when it
+# installs itself); the install must outlive both. So the first run starts
+# the real work as its own systemd unit. sudo clears the environment, so
+# only this script sets OTTO_INSTALL_INNER.
+unit="otto-install-$app-$(date +%s)"
+launch=(systemd-run --quiet --collect --unit="$unit"
+	--description="otto-install $app $release"
+	--property=Type=exec --property=RuntimeMaxSec=900
+	--setenv=OTTO_INSTALL_INNER=1)
 if [[ ${OTTO_INSTALL_INNER:-} != 1 ]]; then
-	exec systemd-run --quiet --wait --pipe --collect \
-		--unit="otto-install-$app-$(date +%s)" \
-		--description="otto-install $app $release" \
-		--property=Type=exec --property=RuntimeMaxSec=900 \
-		--setenv=OTTO_INSTALL_INNER=1 \
-		"$0" "$app" "$release"
+	if [[ -z $run ]]; then
+		# By hand: wait for the unit and show its output here.
+		exec "${launch[@]}" --wait --pipe "$0" "$app" "$release"
+	fi
+	# For otto: make the run's folder, start the unit and return.
+	install -d -m 755 "$STATE" "$STATE/runs"
+	mkdir -m 750 "$STATE/runs/$run" 2>/dev/null || refuse "run $run already exists"
+	chgrp "$RUN_GROUP" "$STATE/runs/$run" || refuse "couldn't give $RUN_GROUP the run's folder"
+	"${launch[@]}" "$0" "$app" "$release" "$run" || refuse "couldn't start the install unit"
+	say "otto-install: started $unit"
+	exit 0
 fi
 
-# From here on we're the unit. Keep a log of our own, and keep going if
-# otto stops listening.
+# From here on we're the unit. Keep a log of our own (and the run's, for
+# otto), and keep going if no one is listening.
 trap '' PIPE
 install -d -m 755 "$STATE" "$STATE/$app"
 install -d -m 700 "$STATE/$app/backups" "$STATE/logs"
 log="$STATE/logs/$(date -u +%Y%m%dT%H%M%SZ)-$app-$release.log"
-exec > >(tee -a "$log" --output-error=warn-nopipe) 2>&1
+logs=("$log")
+if [[ -n $run ]]; then
+	rundir="$STATE/runs/$run"
+	[[ -d $rundir && ! -e $rundir/result.json ]] || refuse "run $run has no folder to write to"
+	install -m 640 -g "$RUN_GROUP" /dev/null "$rundir/log"
+	logs+=("$rundir/log")
+fi
+exec > >(tee -a "${logs[@]}" --output-error=warn-nopipe) 2>&1
 tee_pid=$!
 work=
-# On any exit: drop the download, then let tee write the last lines.
+# On any exit: drop the download, let tee write the last lines, then tell
+# otto how it ended. result.json appears in one step, after the log is
+# complete, so otto never reads half of either.
 # shellcheck disable=SC2329 # run by the EXIT trap
 finish() {
+	local code=$?
 	[[ -n $work ]] && rm -rf -- "$work"
 	exec >&- 2>&-
 	wait "$tee_pid" 2>/dev/null
+	if [[ -n ${rundir:-} ]]; then
+		printf '{"app":"%s","release":"%s","code":%d,"finished_at":%d}\n' \
+			"$app" "$release" "$code" "$(date +%s)" >"$rundir/result.json.new"
+		chgrp "$RUN_GROUP" "$rundir/result.json.new"
+		chmod 640 "$rundir/result.json.new"
+		mv -f "$rundir/result.json.new" "$rundir/result.json"
+	fi
 }
 trap finish EXIT
+# Stopped by systemd (RuntimeMaxSec) or by hand: nothing is known.
+trap 'say "otto-install: stopped before it finished; check $app now"; exit 11' TERM INT HUP
 
 exec 9>/run/otto-install.lock
 flock -n 9 || refuse "another install is running"
@@ -219,6 +270,10 @@ find "$STATE/$app/backups" -mindepth 1 -maxdepth 1 -type d | sort | head -n -"$K
 	while read -r old; do rm -rf -- "$old"; done
 find "$STATE/logs" -mindepth 1 -maxdepth 1 -type f -name '*.log' | sort | head -n -50 |
 	while read -r old; do rm -f -- "$old"; done
+# Runs are named <deploy>-<time>; keep the newest by time, never this one.
+find "$STATE/runs" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null |
+	grep -E '^[0-9]+-[0-9]+$' | grep -vxF -- "$run" | sort -t- -k2,2n | head -n -"$KEEP_RUNS" |
+	while read -r old; do rm -rf -- "${STATE:?}/runs/$old"; done
 
 step "Done: $app runs $release"
 exit 0
