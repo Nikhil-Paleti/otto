@@ -53,7 +53,8 @@ pub struct AppView {
     last_deploy: Option<Deploy>,
 }
 
-async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
+/// One app as the page (and the MCP) shows it.
+pub(crate) async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
     let app = state
         .apps
         .get(name)
@@ -90,9 +91,15 @@ async fn refresh(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<AppView>> {
+    Ok(Json(check_github(&state, &name).await?))
+}
+
+/// Asks GitHub for an app's releases again, unless otto asked in the last
+/// few seconds, and returns the app as the page shows it.
+pub(crate) async fn check_github(state: &AppState, name: &str) -> ApiResult<AppView> {
     let app = state
         .apps
-        .get(&name)
+        .get(name)
         .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?
         .clone();
     let recent = state
@@ -103,7 +110,7 @@ async fn refresh(
     if !recent {
         state.releases.check(&app).await;
     }
-    Ok(Json(view(&state, &app.name).await?))
+    view(state, &app.name).await
 }
 
 #[derive(Deserialize)]

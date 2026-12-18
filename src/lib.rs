@@ -10,6 +10,7 @@ pub mod auth;
 pub mod db;
 pub mod deploy;
 pub mod error;
+pub mod mcp;
 pub mod releases;
 pub mod same_site;
 pub mod web;
@@ -60,8 +61,9 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
 }
 
 /// Builds the HTTP router. Every request but `/healthz` needs the proxy's
-/// secret, everything under `/api` also needs the owner, and writes must
-/// come from otto's own pages or from programs that aren't browsers.
+/// secret, everything under `/api` also needs the owner signed in in a
+/// browser, `/mcp` needs the owner's agent, and writes must come from
+/// otto's own pages or from programs that aren't browsers.
 pub fn app(state: AppState, auth: auth::Auth, sign_out: Option<web::SignOutUrl>) -> Router {
     let mut api = api::routes()
         .route("/api/config", get(web::config))
@@ -72,9 +74,14 @@ pub fn app(state: AppState, auth: auth::Auth, sign_out: Option<web::SignOutUrl>)
     if let Some(url) = sign_out {
         api = api.layer(Extension(url));
     }
+    let mcp = mcp::routes().route_layer(axum::middleware::from_fn_with_state(
+        auth.clone(),
+        auth::identify_agent,
+    ));
     Router::new()
         .route("/healthz", get(healthz))
         .merge(api)
+        .merge(mcp)
         .fallback(web::serve)
         .with_state(state)
         .layer(axum::middleware::from_fn(same_site::guard))
@@ -96,11 +103,11 @@ async fn healthz(State(state): State<AppState>) -> Response {
 }
 
 /// Headers every answer gets, refusals from the proxy gate included. Data
-/// (`/api`, `/healthz`) is never kept by a browser or a cache in between;
+/// (`/api`, `/mcp`, `/healthz`) is never kept by a browser or a cache in between;
 /// the web app's files keep their own cache rules and content policy.
 async fn locked_down(req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    let data = path == "/api" || path.starts_with("/api/") || path == "/healthz";
+    let data = path == "/api" || path.starts_with("/api/") || path == "/mcp" || path == "/healthz";
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     if data {
