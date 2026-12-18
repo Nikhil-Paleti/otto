@@ -99,6 +99,32 @@ pub fn fake_script(dir: &Path, body: &str) -> PathBuf {
     path
 }
 
+/// Writes a stand-in for otto-install into `dir`, as otto sees it: given
+/// an app, a release and a run id, it makes `<state>/runs/<run>`, starts
+/// `body` in the background with its output going to the run's log, and
+/// returns. When `body` ends, its exit code goes into the run's
+/// result.json, as the real script's unit does.
+pub fn fake_install(dir: &Path, state: &Path, body: &str) -> PathBuf {
+    fake_script(
+        dir,
+        &format!(
+            r#"run="{state}/runs/$3"
+mkdir -p "$run" || exit 12
+(
+  ( {body}
+  ) >"$run/log" 2>&1
+  code=$?
+  printf '{{"app":"%s","release":"%s","code":%d,"finished_at":0}}
+' "$1" "$2" "$code" >"$run/result.json.new"
+  mv "$run/result.json.new" "$run/result.json"
+) </dev/null >/dev/null 2>&1 &
+echo "otto-install: started"
+"#,
+            state = state.display()
+        ),
+    )
+}
+
 /// Waits for a deploy to end and returns it with all its lines.
 pub async fn wait_for_end(d: &Deployer, id: i64) -> (Deploy, Vec<Line>) {
     for _ in 0..200 {
@@ -139,8 +165,9 @@ impl TestApp {
     async fn build(auth: Auth) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("state");
-        let script = fake_script(
+        let script = fake_install(
             dir.path(),
+            &state_dir,
             &format!(
                 "echo \"==> $1 $2\"\necho done\nmkdir -p {s}/$1 && echo \"$2\" > {s}/$1/current\n",
                 s = state_dir.display()
@@ -157,7 +184,8 @@ impl TestApp {
                 vec![script.display().to_string()],
                 state_dir,
                 Duration::from_secs(10),
-            ),
+            )
+            .poll_every(Duration::from_millis(10)),
         };
         Self {
             router: app(state.clone(), auth, None),
