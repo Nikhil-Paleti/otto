@@ -1,0 +1,6 @@
+# otto may run its install script as root, and nothing else. The script
+# checks its two arguments itself (an app it knows and a main-<commit> tag),
+# so any arguments are allowed here. Install with:
+#   sudo install -o root -g root -m 440 otto.sudoers /etc/sudoers.d/otto
+#   sudo visudo -c
+otto ALL=(root) NOPASSWD: /usr/local/sbin/otto-install

@@ -1,0 +1,224 @@
+#!/bin/bash
+# otto-install: install one release of one app on this server, and put the
+# old version back by itself if the new one won't come up.
+#
+#   sudo otto-install <app> <release>      e.g.  sudo otto-install slate main-90aac0b
+#
+# otto runs this through one sudoers rule (deploy/otto.sudoers). It is the
+# only thing otto can do as root, so it trusts nothing otto sends: it takes
+# an app name from the list below and a release tag shaped like
+# main-<commit>, downloads that release from the app's own GitHub
+# repository, and checks the file against the checksum published with it.
+#
+# Steps: download and check, stop the app, back up the binary and the
+# database (with its WAL), swap the binary, start the app, wait for
+# /healthz. If any step after the stop fails, it puts the old binary and
+# database back and starts the app again.
+#
+# Exit codes, which otto shows:
+#   0   installed and healthy
+#   10  failed; the old version is back and healthy
+#   11  failed, and putting the old version back failed too: look now
+#   12  refused or failed before anything changed
+#
+# Install as root, owned by root, not writable by anyone else:
+#   sudo install -o root -g root -m 755 otto-install /usr/local/sbin/otto-install
+#
+# It never touches config, secrets, Caddy or migrations/ files: a release
+# that needs a config change is still a deploy by hand.
+
+set -uo pipefail
+umask 022
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+# Where otto-install keeps what each app runs, its backups and its logs.
+STATE=/var/lib/otto-install
+# Backups kept per app (each is a binary and a copy of the database).
+KEEP=5
+# Seconds to wait for /healthz after a start.
+HEALTH_WAIT=30
+
+say() { printf '%s\n' "$*"; }
+step() { printf '==> %s\n' "$*"; }
+refuse() {
+	printf 'otto-install: %s\n' "$*" >&2
+	exit 12
+}
+
+[[ $EUID -eq 0 ]] || refuse "run me as root (otto runs me through sudo)"
+[[ $# -eq 2 ]] || refuse "usage: otto-install <app> <release>"
+app=$1
+release=$2
+[[ $release =~ ^main-[0-9a-f]{7,40}$ ]] || refuse "$release isn't a release tag (main-<commit>)"
+
+# The apps otto may deploy, and where each one lives. Nothing else can be
+# installed. Add an app here (and to OTTO_APPS) once it has done its first
+# install by hand.
+case $app in
+slate)
+	repo=Nikhil-Paleti/slate
+	bin=/usr/local/bin/slate
+	service=slate
+	db=/var/lib/slate/slate.db
+	health=http://127.0.0.1:8001/healthz
+	;;
+kite)
+	repo=Nikhil-Paleti/kite
+	bin=/usr/local/bin/kite
+	service=kite
+	db=/var/lib/kite/kite.db
+	health=http://127.0.0.1:8002/healthz
+	;;
+*) refuse "otto doesn't deploy $app" ;;
+esac
+asset="$app-x86_64-linux-musl"
+
+# otto runs in a sandbox and may restart; the install must outlive both. So
+# the first run starts the real work as its own systemd unit and passes its
+# output back. sudo clears the environment, so only this script sets
+# OTTO_INSTALL_INNER.
+if [[ ${OTTO_INSTALL_INNER:-} != 1 ]]; then
+	exec systemd-run --quiet --wait --pipe --collect \
+		--unit="otto-install-$app-$(date +%s)" \
+		--description="otto-install $app $release" \
+		--property=Type=exec --property=RuntimeMaxSec=900 \
+		--setenv=OTTO_INSTALL_INNER=1 \
+		"$0" "$app" "$release"
+fi
+
+# From here on we're the unit. Keep a log of our own, and keep going if
+# otto stops listening.
+trap '' PIPE
+install -d -m 755 "$STATE" "$STATE/$app"
+install -d -m 700 "$STATE/$app/backups" "$STATE/logs"
+log="$STATE/logs/$(date -u +%Y%m%dT%H%M%SZ)-$app-$release.log"
+exec > >(tee -a "$log" --output-error=warn-nopipe) 2>&1
+tee_pid=$!
+work=
+# On any exit: drop the download, then let tee write the last lines.
+# shellcheck disable=SC2329 # run by the EXIT trap
+finish() {
+	[[ -n $work ]] && rm -rf -- "$work"
+	exec >&- 2>&-
+	wait "$tee_pid" 2>/dev/null
+}
+trap finish EXIT
+
+exec 9>/run/otto-install.lock
+flock -n 9 || refuse "another install is running"
+
+[[ -x $bin ]] || refuse "$app isn't installed here yet; do its first install by hand (docs/setup.md in otto)"
+systemctl cat "$service.service" >/dev/null 2>&1 || refuse "there's no $service service"
+
+previous=$(cat "$STATE/$app/current" 2>/dev/null || true)
+[[ $previous =~ ^main-[0-9a-f]{7,40}$ ]] || previous=unknown
+before=$previous
+[[ $before != unknown ]] || before="the version that ran before"
+say "otto-install: $app $previous -> $release"
+
+work=$(mktemp -d "$STATE/$app/download.XXXXXX")
+
+# 1. Download and check, before anything changes.
+step "Downloading $asset from $repo $release"
+base="https://github.com/$repo/releases/download/$release"
+for f in "$asset" "$asset.sha256"; do
+	curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+		--retry 2 --max-time 300 -o "$work/$f" "$base/$f" ||
+		refuse "couldn't download $f from the $release release"
+done
+expected=$(awk 'NR == 1 { print $1 }' "$work/$asset.sha256")
+[[ $expected =~ ^[0-9a-f]{64}$ ]] || refuse "the release's checksum file isn't a sha256"
+actual=$(sha256sum "$work/$asset" | awk '{ print $1 }')
+[[ $actual == "$expected" ]] || refuse "checksum mismatch: the release says $expected, the download is $actual"
+[[ $(head -c 4 "$work/$asset" | od -An -tx1 | tr -d ' \n') == 7f454c46 ]] ||
+	refuse "the download isn't a Linux program"
+say "sha256 $actual matches"
+
+healthy() {
+	local i
+	for ((i = 0; i < HEALTH_WAIT; i++)); do
+		sleep 1
+		if systemctl is-active --quiet "$service" &&
+			[[ $(curl -fsS --max-time 3 "$health" 2>/dev/null) =~ \"ok\":\ *true ]]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+show_journal() {
+	say "Last lines from $service's log:"
+	journalctl -u "$service" -n 20 --no-pager -o cat 2>&1 | sed 's/^/  /'
+}
+
+# 2. Stop and back up. A failure here starts the old version again.
+step "Stopping $service"
+systemctl stop "$service" || {
+	systemctl start "$service"
+	refuse "couldn't stop $service"
+}
+backup="$STATE/$app/backups/$(date -u +%Y%m%dT%H%M%SZ)-$previous"
+step "Backing up the binary and database to $backup"
+backed_up() {
+	mkdir -m 700 "$backup" &&
+		cp -p "$bin" "$backup/bin" &&
+		for f in "$db" "$db-wal" "$db-shm"; do
+			if [[ -e $f ]]; then cp -p "$f" "$backup/" || return 1; fi
+		done
+}
+if ! backed_up; then
+	rm -rf -- "$backup"
+	systemctl start "$service"
+	refuse "couldn't back up; $service is running its old version again"
+fi
+
+# Puts a binary in place in one step, so the app never sees half a file.
+swap_in() {
+	install -m 755 -o root -g root "$1" "$bin.otto-new" && mv -f "$bin.otto-new" "$bin"
+}
+
+rollback() {
+	say "otto-install: $1"
+	show_journal
+	step "Rolling back to $before"
+	systemctl stop "$service" 2>/dev/null
+	local ok=1 f
+	swap_in "$backup/bin" || ok=0
+	for f in "$db" "$db-wal" "$db-shm"; do
+		rm -f -- "$f"
+		if [[ -e $backup/$(basename "$f") ]]; then
+			cp -p "$backup/$(basename "$f")" "$f" || ok=0
+		fi
+	done
+	systemctl start "$service" || ok=0
+	if ((ok)) && healthy; then
+		say "otto-install: $app is back on $before and healthy"
+		exit 10
+	fi
+	show_journal
+	say "otto-install: ROLLBACK FAILED. $app may be down. The backup is in $backup"
+	exit 11
+}
+
+# 3. Swap and start.
+step "Installing $release"
+swap_in "$work/$asset" || rollback "couldn't put the new binary in place"
+step "Starting $service"
+systemctl start "$service" || rollback "$service didn't start"
+
+# 4. Health.
+step "Waiting for $health"
+healthy || rollback "$service isn't healthy after ${HEALTH_WAIT}s"
+
+printf '%s\n' "$release" >"$STATE/$app/current.new" && mv -f "$STATE/$app/current.new" "$STATE/$app/current"
+chmod 644 "$STATE/$app/current"
+
+# Keep the newest backups and logs.
+find "$STATE/$app/backups" -mindepth 1 -maxdepth 1 -type d | sort | head -n -"$KEEP" |
+	while read -r old; do rm -rf -- "$old"; done
+find "$STATE/logs" -mindepth 1 -maxdepth 1 -type f -name '*.log' | sort | head -n -50 |
+	while read -r old; do rm -f -- "$old"; done
+
+step "Done: $app runs $release"
+exit 0
