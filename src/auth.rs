@@ -9,9 +9,11 @@
 //! reach otto's port is refused before otto looks at who it says it is.
 //!
 //! otto is for one person, named by `OTTO_OWNER` exactly as the proxy names
-//! them, signed in in a browser: the proxy must say so in `X-Tessera-Via`
-//! (`session`). A deploy restarts a live app, so agents' tokens are refused
-//! even when the proxy lets them through.
+//! them. The page and its API take that person signed in in a browser: the
+//! proxy must say so in `X-Tessera-Via` (`session`). A deploy restarts a
+//! live app, so agents' tokens are refused there even when the proxy lets
+//! them through. `/mcp` is the other way round: it is for the owner's
+//! agents (`token` or `oauth`), and everything it offers only reads.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -50,9 +52,38 @@ pub enum Auth {
 pub struct IdentityHeaders {
     /// The signed-in person, matched against the owner.
     pub user: HeaderName,
-    /// How they signed in. When set, only `session` (a browser) gets in;
+    /// How they signed in. When set, the page and its API take only
+    /// `session` (a browser) and `/mcp` only `token` or `oauth` (an agent);
     /// anything else, or nothing, is refused.
     pub via: Option<HeaderName>,
+}
+
+/// Which way into otto a request is using.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Door {
+    /// The page and its API: the owner, signed in in a browser.
+    Person,
+    /// `/mcp`: the owner's agents, reading only.
+    Agent,
+}
+
+impl Door {
+    fn admits(self, via: &str) -> bool {
+        match self {
+            Door::Person => via == "session",
+            Door::Agent => matches!(via, "token" | "oauth"),
+        }
+    }
+
+    fn refusal(self) -> ApiError {
+        ApiError::Forbidden(match self {
+            Door::Person => "otto takes deploys from a person signed in, not from tokens".into(),
+            Door::Agent => {
+                "otto's MCP is for agents (a token or a connector); in a browser, use the page"
+                    .into()
+            }
+        })
+    }
 }
 
 impl IdentityHeaders {
@@ -78,8 +109,9 @@ impl IdentityHeaders {
         Ok(h)
     }
 
-    /// The person these headers name, or why they name no one.
-    fn person(&self, h: &HeaderMap) -> Result<String, ApiError> {
+    /// The person these headers name, or why they name no one or came the
+    /// wrong way in.
+    fn person(&self, h: &HeaderMap, door: Door) -> Result<String, ApiError> {
         let one = |name: &HeaderName| {
             let mut all = h.get_all(name).iter();
             match (all.next(), all.next()) {
@@ -95,11 +127,9 @@ impl IdentityHeaders {
         };
         let user = one(&self.user)?.ok_or(ApiError::Unauthorized)?;
         if let Some(via) = &self.via
-            && one(via)?.as_deref() != Some("session")
+            && !one(via)?.is_some_and(|v| door.admits(&v))
         {
-            return Err(ApiError::Forbidden(
-                "otto takes deploys from a person signed in, not from tokens".into(),
-            ));
+            return Err(door.refusal());
         }
         Ok(user)
     }
@@ -234,12 +264,22 @@ pub struct Caller {
     pub user: String,
 }
 
-/// Finds the caller and refuses anyone but the owner.
-pub async fn identify(State(auth): State<Auth>, mut req: Request, next: Next) -> Response {
-    let caller = match &auth {
+/// Finds the caller on the page and its API, and refuses anyone but the
+/// owner signed in in a browser.
+pub async fn identify(State(auth): State<Auth>, req: Request, next: Next) -> Response {
+    let_in(&auth, Door::Person, req, next).await
+}
+
+/// Finds the caller on `/mcp`, and refuses anyone but the owner's agents.
+pub async fn identify_agent(State(auth): State<Auth>, req: Request, next: Next) -> Response {
+    let_in(&auth, Door::Agent, req, next).await
+}
+
+async fn let_in(auth: &Auth, door: Door, mut req: Request, next: Next) -> Response {
+    let caller = match auth {
         #[cfg(any(debug_assertions, test))]
         Auth::Dev(user) => Caller { user: user.clone() },
-        Auth::Proxy { owner, headers, .. } => match headers.person(req.headers()) {
+        Auth::Proxy { owner, headers, .. } => match headers.person(req.headers(), door) {
             Ok(user) if *user == **owner => Caller { user },
             Ok(_) => {
                 return ApiError::Forbidden("this otto belongs to someone else".into())
