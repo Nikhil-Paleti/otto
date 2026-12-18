@@ -30,7 +30,7 @@
 
   <dl>
     <dt>Running</dt>
-    <dd class="mono">{app.current ? shortTag(app.current) : 'Not known yet'}</dd>
+    <dd class:mono={!!app.current}>{app.current ? shortTag(app.current) : 'Not known yet'}</dd>
     <dt>Newest build</dt>
     <dd>
       {#if app.latest}
