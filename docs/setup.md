@@ -113,13 +113,60 @@ and watch the log. The page shows each step; if the new version doesn't
 come up, the script puts the old binary and database back by itself.
 
 Backups and logs are in `/var/lib/otto-install/<app>/backups` and
-`/var/lib/otto-install/logs` (the newest 5 backups per app are kept).
+`/var/lib/otto-install/logs` (the newest 5 backups per app are kept). Each
+deploy's log and result, which otto reads, are in
+`/var/lib/otto-install/runs/<run>` (the newest 50 are kept).
+
+## 9. Let otto deploy itself
+
+otto is in the install script's app table (binary `/usr/local/bin/otto`,
+service `otto`, database `/var/lib/otto/otto.db`, health on port 8003).
+To list it on its own page, add it to `OTTO_APPS`:
+
+```sh
+sudo systemctl edit otto
+```
+
+```ini
+[Service]
+Environment=OTTO_APPS=slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite,otto=Nikhil-Paleti/otto
+```
+
+```sh
+sudo systemctl restart otto
+```
+
+A deploy of otto works like any other: the install runs as its own unit,
+stops otto, backs up its binary and database, swaps, starts it and waits
+for `/healthz`, and puts the old otto back if the new one doesn't come up.
+The page loses otto for a few seconds while it restarts, then picks the
+log back up.
+
+### Moving from an otto that predates this
+
+An otto from before self-deploy (main-1a7aa77) runs the install script with
+two arguments and waits on it; this one passes a third, a run id, and
+reads the run's folder. Update both by hand once, script first:
+
+```sh
+# The script, from a checkout of this repository at the new release.
+sudo install -o root -g root -m 755 deploy/otto-install /usr/local/sbin/otto-install
+sudo -u otto sudo -n -l    # still only /usr/local/sbin/otto-install
+
+# The binary, as in step 2, with the new tag.
+sudo install -o root -g root -m 755 otto-x86_64-linux-musl /usr/local/bin/otto
+sudo systemctl restart otto
+curl -s http://127.0.0.1:8003/healthz    # {"ok":true}
+```
+
+The sudoers rule doesn't change. From then on, otto updates itself from
+its page.
 
 ## Adding an app later
 
 1. Install it by hand once, with its own user, service and Caddy site.
 2. Give its repository the release workflow (copy slate's).
 3. Add it to the `case $app in` block in `otto-install` and reinstall the
-   script (step 4).
+   script (step 4). otto can't change this script; it stays a step by hand.
 4. Add `name=owner/repo` to `OTTO_APPS` (`sudo systemctl edit otto`) and
    restart otto.

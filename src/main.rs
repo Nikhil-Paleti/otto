@@ -24,7 +24,7 @@ struct Args {
     #[arg(
         long,
         env = "OTTO_APPS",
-        default_value = "slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite"
+        default_value = "slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite,otto=Nikhil-Paleti/otto"
     )]
     apps: otto::apps::Apps,
 
