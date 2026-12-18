@@ -28,8 +28,8 @@ struct Args {
     )]
     apps: otto::apps::Apps,
 
-    /// The install command, split on spaces. otto adds the app's name and
-    /// the release tag, and nothing else.
+    /// The install command, split on spaces. otto adds the app's name, the
+    /// release tag and a run id, and nothing else.
     #[arg(
         long,
         env = "OTTO_INSTALL",
@@ -38,7 +38,8 @@ struct Args {
     install: String,
 
     /// Where the install script records what each app runs
-    /// (`<dir>/<app>/current`).
+    /// (`<dir>/<app>/current`) and each run's log and result
+    /// (`<dir>/runs/<run>/`).
     #[arg(long, env = "OTTO_STATE_DIR", default_value = "/var/lib/otto-install")]
     state_dir: PathBuf,
 
@@ -50,8 +51,9 @@ struct Args {
     #[arg(long, env = "OTTO_GITHUB_API", default_value = otto::releases::GITHUB_API)]
     github_api: String,
 
-    /// Minutes otto waits for one deploy before stopping the script.
-    #[arg(long, env = "OTTO_DEPLOY_TIMEOUT_MINUTES", default_value_t = 15)]
+    /// Minutes otto waits for one deploy's result. A little longer than
+    /// the install's own limit (15 minutes), so its result arrives first.
+    #[arg(long, env = "OTTO_DEPLOY_TIMEOUT_MINUTES", default_value_t = 17)]
     deploy_timeout_minutes: u64,
 
     /// File holding the secret the proxy sends in `X-Otto-Proxy-Secret`:
@@ -131,7 +133,13 @@ async fn main() -> anyhow::Result<()> {
         args.state_dir.clone(),
         Duration::from_secs(args.deploy_timeout_minutes.max(1) * 60),
     );
-    let interrupted = deployer.mark_interrupted().await?;
+    let (resumed, interrupted) = deployer.resume().await?;
+    if resumed > 0 {
+        tracing::info!(
+            resumed,
+            "picked up the deploy that was running when otto stopped"
+        );
+    }
     if interrupted > 0 {
         tracing::warn!(interrupted, "deploys were running when otto last stopped");
     }

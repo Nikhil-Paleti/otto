@@ -1,26 +1,31 @@
 //! Running a deploy: otto starts the install script for one app and one
-//! release, keeps every line it prints, and records how it ended.
+//! release, follows what it prints, and records how it ended.
 //!
 //! otto itself can't change anything on the server. The script
 //! (deploy/otto-install) runs as root through one sudoers rule, takes only
-//! an app name and a release tag, downloads that release from the app's own
-//! repository, checks it, backs up, swaps, restarts, checks health, and puts
-//! the old version back by itself when anything fails. Its exit code says
-//! which way it went: 0 installed, 10 rolled back, 11 couldn't roll back,
-//! 12 refused before changing anything.
+//! an app name, a release tag and a run id, downloads that release from
+//! the app's own repository, checks it, backs up, swaps, restarts, checks
+//! health, and puts the old version back by itself when anything fails.
+//!
+//! The script starts the install as its own systemd unit and returns at
+//! once. The unit writes its output to `<state dir>/runs/<run>/log` and,
+//! once that is complete, `<state dir>/runs/<run>/result.json` with its
+//! exit code: 0 installed, 10 rolled back, 11 couldn't roll back, 12
+//! refused before changing anything. otto reads that folder, so an install
+//! carries on while otto restarts, and otto picks it up again when it
+//! comes back. That is what lets otto install itself.
 //!
 //! One deploy runs at a time, across all apps.
 
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
-use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
-use tokio::sync::mpsc;
 
 use crate::apps::is_release_tag;
 use crate::db::Db;
@@ -31,6 +36,8 @@ use crate::now_ms;
 /// dozen; these only stop a runaway script from filling the disk.
 const MAX_LINES: i64 = 5000;
 const MAX_LINE: usize = 2000;
+/// How long the script may take to start the install's unit and return.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A deploy as the history shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -83,8 +90,10 @@ pub struct Deployer {
     state_dir: Arc<PathBuf>,
     /// The deploy running now, if any.
     busy: Arc<Mutex<Option<i64>>>,
-    /// How long otto waits for the script before stopping it.
+    /// How long after a deploy starts otto stops waiting for its result.
     timeout: Duration,
+    /// How often otto looks at a running install's folder.
+    poll: Duration,
 }
 
 impl Deployer {
@@ -96,22 +105,72 @@ impl Deployer {
             state_dir: Arc::new(state_dir),
             busy: Arc::default(),
             timeout,
+            poll: Duration::from_millis(500),
         }
     }
 
-    /// Marks deploys that were running when otto last stopped: otto never
-    /// heard how they ended, so the page says so instead of "running".
-    pub async fn mark_interrupted(&self) -> anyhow::Result<usize> {
+    /// Looks at a running install's folder this often (tests look often).
+    #[cfg(test)]
+    pub(crate) fn poll_every(mut self, every: Duration) -> Self {
+        self.poll = every;
+        self
+    }
+
+    /// Picks up the deploy that was running when otto last stopped, as when
+    /// otto installs itself: if its install left a folder, otto follows it
+    /// to the end again. Any other deploy left running never started an
+    /// install otto can follow, so the page says it was interrupted. Returns
+    /// how many were picked up and how many marked.
+    pub async fn resume(&self) -> anyhow::Result<(usize, usize)> {
+        let running = self
+            .db
+            .call(|c| {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT {COLUMNS} FROM deploys WHERE status = 'running' ORDER BY id DESC"
+                ))?;
+                let rows = stmt
+                    .query_map([], deploy_from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
+        let mut resumed = 0;
+        let mut lost = Vec::new();
+        for d in running {
+            let run = run_id(d.id, d.started_at);
+            if resumed == 0 && self.run_dir(&run).is_dir() {
+                *self.busy.lock().unwrap_or_else(|e| e.into_inner()) = Some(d.id);
+                tracing::info!(
+                    id = d.id,
+                    app = d.app,
+                    release = d.release,
+                    "following a deploy again"
+                );
+                self.spawn_follow(d.id, run, d.started_at, d.app, d.release);
+                resumed += 1;
+            } else {
+                lost.push(d.id);
+            }
+        }
+        let marked = lost.len();
         let now = now_ms();
         self.db
             .call(move |c| {
-                Ok(c.execute(
-                    "UPDATE deploys SET status = 'interrupted', finished_at = ?1 \
-                     WHERE status = 'running'",
-                    [now],
-                )?)
+                for id in lost {
+                    c.execute(
+                        "UPDATE deploys SET status = 'interrupted', finished_at = ?2 \
+                         WHERE id = ?1 AND status = 'running'",
+                        params![id, now],
+                    )?;
+                }
+                Ok(())
             })
-            .await
+            .await?;
+        Ok((resumed, marked))
+    }
+
+    fn run_dir(&self, run: &str) -> PathBuf {
+        self.state_dir.join("runs").join(run)
     }
 
     /// The release the install script last installed for `app`, if it has.
@@ -150,13 +209,14 @@ impl Deployer {
             // Held (with no id yet) until the row exists.
             *busy = Some(0);
         }
+        let started_at = now_ms();
         let row = (
             app.to_owned(),
             release.to_owned(),
             self.current(app),
             kind.as_str(),
             user.to_owned(),
-            now_ms(),
+            started_at,
         );
         let inserted = self
             .db
@@ -187,88 +247,182 @@ impl Deployer {
         );
         let this = self.clone();
         let (app, release) = (app.to_owned(), release.to_owned());
+        let run = run_id(id, started_at);
         tokio::spawn(async move {
-            let (status, code) = this.run(id, &app, &release).await;
-            if let Err(e) = this.finish(id, status, code).await {
-                tracing::error!(
-                    id,
-                    error = format!("{e:#}"),
-                    "couldn't record how a deploy ended"
-                );
+            match this.launch(id, &app, &release, &run).await {
+                Ok(()) => this.spawn_follow(id, run, started_at, app, release),
+                Err((status, code)) => this.end(id, &app, &release, status, code).await,
             }
-            tracing::info!(id, app, release, status, "deploy finished");
-            *this.busy.lock().unwrap_or_else(|e| e.into_inner()) = None;
         });
         Ok(id)
     }
 
-    /// Runs the script to the end and says how it went.
-    async fn run(&self, id: i64, app: &str, release: &str) -> (&'static str, Option<i32>) {
-        let mut child = match Command::new(&self.command[0])
+    /// Runs the script, which starts the install and returns. Its output
+    /// goes into the log only when it didn't start one, to say why.
+    async fn launch(
+        &self,
+        id: i64,
+        app: &str,
+        release: &str,
+        run: &str,
+    ) -> Result<(), (&'static str, Option<i32>)> {
+        let child = Command::new(&self.command[0])
             .args(&self.command[1..])
-            .arg(app)
-            .arg(release)
+            .args([app, release, run])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()
-        {
+            .spawn();
+        let child = match child {
             Ok(child) => child,
             Err(e) => {
                 let line = format!("otto couldn't start {}: {e}", self.command.join(" "));
                 self.say(id, 1, &line).await;
+                return Err(("failed", None));
+            }
+        };
+        let output = match tokio::time::timeout(LAUNCH_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => {
+                self.say(id, 1, &format!("otto lost the install script: {e}"))
+                    .await;
+                return Err(("failed", None));
+            }
+            Err(_) => {
+                let line = format!(
+                    "the install script didn't start the install within {}s",
+                    LAUNCH_TIMEOUT.as_secs()
+                );
+                self.say(id, 1, &line).await;
+                return Err(("failed", None));
+            }
+        };
+        let code = output.status.code();
+        if code == Some(0) {
+            return Ok(());
+        }
+        let mut seq = 0;
+        for text in [&output.stdout, &output.stderr] {
+            for line in String::from_utf8_lossy(text).lines() {
+                seq += 1;
+                if seq <= MAX_LINES {
+                    self.say(id, seq, line).await;
+                }
+            }
+        }
+        Err((status_of(code), code))
+    }
+
+    /// Follows a started install in the background until it ends.
+    fn spawn_follow(&self, id: i64, run: String, started_at: i64, app: String, release: String) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let (status, code) = this.follow(id, &run, started_at, &app, &release).await;
+            this.end(id, &app, &release, status, code).await;
+        });
+    }
+
+    /// Copies the install's log into the deploy's lines as it grows, until
+    /// its result appears or the deploy runs out of time. Line n of the log
+    /// is line n of the deploy, so after a restart otto adds only what it
+    /// hadn't seen.
+    async fn follow(
+        &self,
+        id: i64,
+        run: &str,
+        started_at: i64,
+        app: &str,
+        release: &str,
+    ) -> (&'static str, Option<i32>) {
+        let dir = self.run_dir(run);
+        let seen = self.last_seq(id).await;
+        let mut log = LogReader::default();
+        let deadline = started_at.saturating_add(self.timeout.as_millis() as i64);
+        loop {
+            // The result is written after the log is complete, so look for
+            // it first: if it's there, the log read next is whole.
+            let result = std::fs::read(dir.join("result.json")).ok();
+            let trouble = match log.read(&dir.join("log"), result.is_some()) {
+                Ok(lines) => {
+                    for text in lines {
+                        log.count += 1;
+                        if log.count > seen && log.count <= MAX_LINES {
+                            self.say(id, log.count, &text).await;
+                        }
+                    }
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            };
+            let next = log.count.max(seen) + 1;
+            if let Some(bytes) = result {
+                return match serde_json::from_slice::<RunResult>(&bytes) {
+                    Ok(r) if r.app == app && r.release == release => {
+                        (status_of(Some(r.code)), Some(r.code))
+                    }
+                    Ok(r) => {
+                        let line = format!(
+                            "the install's result is for {} {}, not this deploy",
+                            r.app, r.release
+                        );
+                        self.say(id, next, &line).await;
+                        ("failed", None)
+                    }
+                    Err(e) => {
+                        let line = format!("otto couldn't read the install's result: {e}");
+                        self.say(id, next, &line).await;
+                        ("failed", None)
+                    }
+                };
+            }
+            if now_ms() >= deadline {
+                let mut line = format!(
+                    "otto stopped waiting for the install after {} minutes; check {app} on the server",
+                    self.timeout.as_secs() / 60
+                );
+                if let Some(why) = &trouble {
+                    line.push_str(&format!(" (otto couldn't read its log: {why})"));
+                }
+                self.say(id, next, &line).await;
                 return ("failed", None);
             }
-        };
-        let (tx, mut rx) = mpsc::channel::<String>(256);
-        if let Some(out) = child.stdout.take() {
-            forward(out, tx.clone());
+            tokio::time::sleep(self.poll).await;
         }
-        if let Some(err) = child.stderr.take() {
-            forward(err, tx.clone());
-        }
-        drop(tx);
+    }
 
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        let mut seq = 0;
-        loop {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(line)) => {
-                    seq += 1;
-                    if seq <= MAX_LINES {
-                        self.say(id, seq, &line).await;
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    let _ = child.kill().await;
-                    let line = format!(
-                        "otto stopped the script after {} minutes without an end; \
-                         check the app on the server",
-                        self.timeout.as_secs() / 60
-                    );
-                    self.say(id, seq + 1, &line).await;
-                    return ("failed", None);
-                }
-            }
+    /// The last line saved for a deploy, 0 if none.
+    async fn last_seq(&self, id: i64) -> i64 {
+        self.db
+            .call(move |c| {
+                Ok(c.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM deploy_lines WHERE deploy_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap_or(0)
+    }
+
+    /// Records how a deploy ended and frees otto for the next one.
+    async fn end(
+        &self,
+        id: i64,
+        app: &str,
+        release: &str,
+        status: &'static str,
+        code: Option<i32>,
+    ) {
+        if let Err(e) = self.finish(id, status, code).await {
+            tracing::error!(
+                id,
+                error = format!("{e:#}"),
+                "couldn't record how a deploy ended"
+            );
         }
-        let waited = tokio::time::timeout_at(deadline, child.wait()).await;
-        let code = match waited {
-            Ok(Ok(status)) => status.code(),
-            _ => {
-                let _ = child.kill().await;
-                None
-            }
-        };
-        let status = match code {
-            Some(0) => "ok",
-            Some(10) => "rolled_back",
-            Some(11) => "broken",
-            Some(12) => "refused",
-            _ => "failed",
-        };
-        (status, code)
+        tracing::info!(id, app, release, status, "deploy finished");
+        *self.busy.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Records one line of the deploy's log.
@@ -371,47 +525,104 @@ fn deploy_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Deploy> {
     })
 }
 
-/// Sends each line `from` prints down `to`, as text even when it isn't UTF-8.
-fn forward(from: impl AsyncRead + Unpin + Send + 'static, to: mpsc::Sender<String>) {
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(from);
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    let line = line.trim_end_matches(['\n', '\r']).to_owned();
-                    if to.send(line).await.is_err() {
-                        break;
-                    }
-                }
+/// A run's folder name: the deploy's id and when it started, so a run
+/// never reuses the folder of an older one, even after otto's database is
+/// started afresh.
+fn run_id(id: i64, started_at: i64) -> String {
+    format!("{id}-{started_at}")
+}
+
+/// What the script's exit code means.
+fn status_of(code: Option<i32>) -> &'static str {
+    match code {
+        Some(0) => "ok",
+        Some(10) => "rolled_back",
+        Some(11) => "broken",
+        Some(12) => "refused",
+        _ => "failed",
+    }
+}
+
+/// How an install ended, as the install writes it in `result.json`.
+#[derive(Deserialize)]
+struct RunResult {
+    app: String,
+    release: String,
+    code: i32,
+}
+
+/// Reads a growing log a piece at a time and hands back whole lines.
+#[derive(Default)]
+struct LogReader {
+    /// Bytes read so far.
+    offset: u64,
+    /// The start of a line whose end hasn't been written yet.
+    partial: Vec<u8>,
+    /// Lines handed out so far, which the caller counts.
+    count: i64,
+}
+
+impl LogReader {
+    /// The lines added since the last read. A last line with no newline is
+    /// kept back until `to_end`, when the log is known to be complete. A
+    /// log that isn't there yet has no lines.
+    fn read(&mut self, path: &Path, to_end: bool) -> std::io::Result<Vec<String>> {
+        let mut bytes = Vec::new();
+        match std::fs::File::open(path) {
+            Ok(mut f) => {
+                f.seek(SeekFrom::Start(self.offset))?;
+                f.read_to_end(&mut bytes)?;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-    });
+        self.offset += bytes.len() as u64;
+        self.partial.extend_from_slice(&bytes);
+        let mut lines = Vec::new();
+        while let Some(end) = self.partial.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.partial.drain(..=end).collect();
+            lines.push(text_of(&line));
+        }
+        if to_end && !self.partial.is_empty() {
+            lines.push(text_of(&std::mem::take(&mut self.partial)));
+        }
+        Ok(lines)
+    }
+}
+
+/// One line of the log as text, even when it isn't UTF-8.
+fn text_of(line: &[u8]) -> String {
+    String::from_utf8_lossy(line)
+        .trim_end_matches(['\n', '\r'])
+        .to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{fake_script, wait_for_end};
+    use crate::testutil::{fake_install, fake_script, wait_for_end};
 
-    fn deployer(script: &std::path::Path, state: &std::path::Path) -> Deployer {
+    fn deployer(script: &Path, state: &Path) -> Deployer {
         Deployer::new(
             Db::open_in_memory().unwrap(),
             vec![script.display().to_string()],
             state.to_owned(),
             Duration::from_secs(10),
         )
+        .poll_every(Duration::from_millis(10))
+    }
+
+    fn texts(lines: &[Line]) -> Vec<&str> {
+        lines.iter().map(|l| l.text.as_str()).collect()
     }
 
     #[tokio::test]
     async fn keeps_every_line_and_the_end() {
         let dir = tempfile::tempdir().unwrap();
-        let script = fake_script(
+        let script = fake_install(
             dir.path(),
-            "echo \"==> Installing $1 $2\"\necho oops >&2\nprintf 'no newline'\nexit 0\n",
+            dir.path(),
+            "echo \"==> Installing $1 $2\"; echo oops >&2; printf 'no newline'; exit 0",
         );
         let d = deployer(&script, dir.path());
         let id = d
@@ -422,13 +633,34 @@ mod tests {
         assert_eq!(deploy.status, "ok");
         assert_eq!(deploy.exit_code, Some(0));
         assert_eq!(deploy.by_user, "Nikhil");
-        let mut texts: Vec<_> = lines.iter().map(|l| l.text.as_str()).collect();
-        texts.sort_unstable();
         assert_eq!(
-            texts,
-            ["==> Installing slate main-90aac0b", "no newline", "oops"]
+            texts(&lines),
+            ["==> Installing slate main-90aac0b", "oops", "no newline"]
+        );
+        assert_eq!(
+            lines.iter().map(|l| l.seq).collect::<Vec<_>>(),
+            [1, 2, 3],
+            "line n of the log is line n of the deploy"
         );
         assert!(d.running().is_none());
+    }
+
+    #[tokio::test]
+    async fn passes_the_app_the_release_and_a_run_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_install(dir.path(), dir.path(), "echo \"$1 $2\"");
+        let d = deployer(&script, dir.path());
+        let id = d
+            .start("slate", "main-90aac0b", Kind::Deploy, "n")
+            .await
+            .unwrap();
+        let (deploy, lines) = wait_for_end(&d, id).await;
+        assert_eq!(texts(&lines), ["slate main-90aac0b"]);
+        let run = dir
+            .path()
+            .join("runs")
+            .join(format!("{id}-{}", deploy.started_at));
+        assert!(run.join("result.json").is_file(), "{run:?}");
     }
 
     #[tokio::test]
@@ -440,7 +672,7 @@ mod tests {
             (12, "refused"),
             (1, "failed"),
         ] {
-            let script = fake_script(dir.path(), &format!("exit {code}\n"));
+            let script = fake_install(dir.path(), dir.path(), &format!("exit {code}"));
             let d = deployer(&script, dir.path());
             let id = d
                 .start("slate", "main-90aac0b", Kind::Deploy, "n")
@@ -448,13 +680,32 @@ mod tests {
                 .unwrap();
             let (deploy, _) = wait_for_end(&d, id).await;
             assert_eq!(deploy.status, status, "exit {code}");
+            assert_eq!(deploy.exit_code, Some(code));
         }
+    }
+
+    #[tokio::test]
+    async fn a_script_that_refuses_to_start_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_script(
+            dir.path(),
+            "echo \"otto-install: run $3 already exists\" >&2\nexit 12\n",
+        );
+        let d = deployer(&script, dir.path());
+        let id = d
+            .start("slate", "main-90aac0b", Kind::Deploy, "n")
+            .await
+            .unwrap();
+        let (deploy, lines) = wait_for_end(&d, id).await;
+        assert_eq!(deploy.status, "refused");
+        assert_eq!(deploy.exit_code, Some(12));
+        assert!(lines[0].text.contains("already exists"), "{lines:?}");
     }
 
     #[tokio::test]
     async fn one_deploy_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
-        let script = fake_script(dir.path(), "sleep 1\n");
+        let script = fake_install(dir.path(), dir.path(), "sleep 1");
         let d = deployer(&script, dir.path());
         let first = d
             .start("slate", "main-90aac0b", Kind::Deploy, "n")
@@ -466,6 +717,30 @@ mod tests {
         wait_for_end(&d, first).await;
         let next = d.start("kite", "main-1234567", Kind::Deploy, "n").await;
         assert!(next.is_ok(), "free again once the first ended");
+    }
+
+    #[tokio::test]
+    async fn shows_lines_while_the_install_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_install(dir.path(), dir.path(), "echo first; sleep 1; echo second");
+        let d = deployer(&script, dir.path());
+        let id = d
+            .start("slate", "main-90aac0b", Kind::Deploy, "n")
+            .await
+            .unwrap();
+        let mut saw_first_alone = false;
+        for _ in 0..40 {
+            let (deploy, lines) = d.get(id, 0).await.unwrap().unwrap();
+            if deploy.status == "running" && texts(&lines) == ["first"] {
+                saw_first_alone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_first_alone);
+        let (deploy, lines) = wait_for_end(&d, id).await;
+        assert_eq!(deploy.status, "ok");
+        assert_eq!(texts(&lines), ["first", "second"]);
     }
 
     #[tokio::test]
@@ -482,9 +757,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stops_a_script_that_never_ends() {
+    async fn stops_waiting_for_an_install_that_never_ends() {
         let dir = tempfile::tempdir().unwrap();
-        let script = fake_script(dir.path(), "echo starting\nexec sleep 30\n");
+        let script = fake_install(dir.path(), dir.path(), "echo starting; sleep 30");
         let mut d = deployer(&script, dir.path());
         d.timeout = Duration::from_millis(300);
         let id = d
@@ -493,7 +768,8 @@ mod tests {
             .unwrap();
         let (deploy, lines) = wait_for_end(&d, id).await;
         assert_eq!(deploy.status, "failed");
-        assert!(lines.last().unwrap().text.contains("stopped the script"));
+        assert_eq!(lines[0].text, "starting");
+        assert!(lines.last().unwrap().text.contains("stopped waiting"));
     }
 
     #[tokio::test]
@@ -510,7 +786,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_what_the_script_recorded_and_marks_leftovers() {
+    async fn a_result_for_another_deploy_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // Writes a result naming another release.
+        let script = fake_script(
+            dir.path(),
+            &format!(
+                "mkdir -p {s}/runs/$3 && echo hi > {s}/runs/$3/log && \
+                 echo '{{\"app\":\"slate\",\"release\":\"main-1111111\",\"code\":0}}' > {s}/runs/$3/result.json\n",
+                s = dir.path().display()
+            ),
+        );
+        let d = deployer(&script, dir.path());
+        let id = d
+            .start("slate", "main-90aac0b", Kind::Deploy, "n")
+            .await
+            .unwrap();
+        let (deploy, lines) = wait_for_end(&d, id).await;
+        assert_eq!(deploy.status, "failed");
+        assert_eq!(texts(&lines)[0], "hi");
+        assert!(lines[1].text.contains("not this deploy"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn reads_what_the_script_recorded() {
         let dir = tempfile::tempdir().unwrap();
         let script = fake_script(dir.path(), "exit 0\n");
         let d = deployer(&script, dir.path());
@@ -520,20 +819,84 @@ mod tests {
         assert_eq!(d.current("slate").as_deref(), Some("main-d89888c"));
         std::fs::write(dir.path().join("slate/current"), "garbage\n").unwrap();
         assert_eq!(d.current("slate"), None);
+    }
 
-        d.db.call(|c| {
+    async fn insert_running(d: &Deployer, release: &'static str, started_at: i64) -> i64 {
+        d.db.call(move |c| {
             c.execute(
                 "INSERT INTO deploys (app, release, kind, by_user, started_at, status) \
-                     VALUES ('slate', 'main-1234567', 'deploy', 'n', 1, 'running')",
-                [],
+                 VALUES ('otto', ?1, 'deploy', 'n', ?2, 'running')",
+                params![release, started_at],
             )?;
-            Ok(())
+            Ok(c.last_insert_rowid())
         })
         .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn picks_up_an_install_that_outlived_otto() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_script(dir.path(), "exit 0\n");
+        let d = deployer(&script, dir.path());
+        let now = now_ms();
+        // One otto lost track of (no folder), and the one it was following
+        // when it stopped, with one line already saved.
+        let lost = insert_running(&d, "main-1111111", now).await;
+        let id = insert_running(&d, "main-2222222", now).await;
+        d.say(id, 1, "==> Downloading").await;
+        let run = dir.path().join("runs").join(format!("{id}-{now}"));
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("log"),
+            "==> Downloading\n==> Stopping otto\n==> Done: otto runs main-2222222\n",
+        )
         .unwrap();
-        assert_eq!(d.mark_interrupted().await.unwrap(), 1);
-        let h = d.history(Some("slate".into()), 10).await.unwrap();
-        assert_eq!(h[0].status, "interrupted");
-        assert!(d.history(Some("kite".into()), 10).await.unwrap().is_empty());
+        std::fs::write(
+            run.join("result.json"),
+            r#"{"app":"otto","release":"main-2222222","code":0,"finished_at":1}"#,
+        )
+        .unwrap();
+
+        assert_eq!(d.resume().await.unwrap(), (1, 1));
+        let (deploy, lines) = wait_for_end(&d, id).await;
+        assert_eq!(deploy.status, "ok");
+        assert_eq!(
+            texts(&lines),
+            [
+                "==> Downloading",
+                "==> Stopping otto",
+                "==> Done: otto runs main-2222222"
+            ],
+            "nothing twice"
+        );
+        let (gone, _) = d.get(lost, 0).await.unwrap().unwrap();
+        assert_eq!(gone.status, "interrupted");
+    }
+
+    #[tokio::test]
+    async fn a_deploy_from_before_runs_had_folders_was_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_script(dir.path(), "exit 0\n");
+        let d = deployer(&script, dir.path());
+        let id = insert_running(&d, "main-1111111", 1).await;
+        assert_eq!(d.resume().await.unwrap(), (0, 1));
+        let (deploy, _) = d.get(id, 0).await.unwrap().unwrap();
+        assert_eq!(deploy.status, "interrupted");
+        assert!(d.running().is_none());
+    }
+
+    #[test]
+    fn hands_out_whole_lines_and_the_last_one_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let mut r = LogReader::default();
+        assert!(r.read(&log, false).unwrap().is_empty(), "no log yet");
+        std::fs::write(&log, "one\ntw").unwrap();
+        assert_eq!(r.read(&log, false).unwrap(), ["one"]);
+        std::fs::write(&log, b"one\ntwo\r\nthr\xff").unwrap();
+        assert_eq!(r.read(&log, false).unwrap(), ["two"]);
+        assert_eq!(r.read(&log, true).unwrap(), ["thr\u{fffd}"]);
+        assert!(r.read(&log, true).unwrap().is_empty());
     }
 }
