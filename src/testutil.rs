@@ -1,0 +1,215 @@
+//! Test helpers: an app with a fake GitHub and a fake install script.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path as UrlPath, State};
+use axum::http::{Method, Request, StatusCode};
+use axum::routing::get;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::auth::{Auth, IdentityHeaders, ProxySecrets};
+use crate::db::Db;
+use crate::deploy::{Deploy, Deployer, Line};
+use crate::releases::Releases;
+use crate::{AppState, app};
+
+pub const OWNER: &str = "Nikhil";
+pub const PROXY_SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+/// Each repository's release tags, newest first; `None` answers 404.
+type Repos = Arc<Mutex<HashMap<String, Option<Vec<String>>>>>;
+
+/// GitHub's releases API for a few repositories, on a local port.
+#[derive(Clone)]
+pub struct FakeGithub {
+    pub url: String,
+    repos: Repos,
+}
+
+impl FakeGithub {
+    pub async fn start() -> Self {
+        let repos: Repos = Arc::default();
+        let router = Router::new()
+            .route("/repos/{owner}/{repo}/releases", get(releases))
+            .with_state(repos.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        Self { url, repos }
+    }
+
+    /// The repository's releases, newest first, each with both files.
+    pub fn set_releases(&self, repo: &str, tags: &[&str]) {
+        let tags = tags.iter().map(|t| t.to_string()).collect();
+        self.repos.lock().unwrap().insert(repo.into(), Some(tags));
+    }
+
+    /// The repository answers 404 from now on.
+    pub fn fail(&self, repo: &str) {
+        self.repos.lock().unwrap().insert(repo.into(), None);
+    }
+}
+
+async fn releases(
+    State(repos): State<Repos>,
+    UrlPath((owner, repo)): UrlPath<(String, String)>,
+) -> (StatusCode, axum::Json<Value>) {
+    let app = repo.clone();
+    match repos.lock().unwrap().get(&format!("{owner}/{repo}")) {
+        Some(Some(tags)) => {
+            let list = tags
+                .iter()
+                .map(|t| {
+                    json!({
+                        "tag_name": t,
+                        "name": format!("Release {t}"),
+                        "draft": false,
+                        "published_at": "2026-12-17T10:00:00Z",
+                        "html_url": format!("https://github.com/{owner}/{repo}/releases/tag/{t}"),
+                        "assets": [
+                            {"name": format!("{app}-x86_64-linux-musl")},
+                            {"name": format!("{app}-x86_64-linux-musl.sha256")},
+                        ],
+                    })
+                })
+                .collect();
+            (StatusCode::OK, axum::Json(Value::Array(list)))
+        }
+        _ => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"message": "Not Found"})),
+        ),
+    }
+}
+
+/// Writes an executable shell script with `body` into `dir`.
+pub fn fake_script(dir: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let n = std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0);
+    let path = dir.join(format!("install-{n}.sh"));
+    std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Waits for a deploy to end and returns it with all its lines.
+pub async fn wait_for_end(d: &Deployer, id: i64) -> (Deploy, Vec<Line>) {
+    for _ in 0..200 {
+        let (deploy, lines) = d.get(id, 0).await.unwrap().unwrap();
+        if deploy.status != "running" && d.running() != Some(id) {
+            return (deploy, lines);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("deploy {id} never ended");
+}
+
+/// The whole app, with a fake GitHub and an install script that prints
+/// what it was asked and records it, as the real one does.
+pub struct TestApp {
+    pub router: Router,
+    pub github: FakeGithub,
+    pub state: AppState,
+    dir: tempfile::TempDir,
+}
+
+impl TestApp {
+    /// No login: every request is the owner.
+    pub async fn new() -> Self {
+        Self::build(Auth::Dev(OWNER.into())).await
+    }
+
+    /// Behind the proxy, with `x-auth-user` and `x-auth-via` headers.
+    pub async fn with_proxy() -> Self {
+        Self::build(Auth::Proxy {
+            secrets: ProxySecrets::new(vec![PROXY_SECRET.into()]).unwrap(),
+            owner: OWNER.into(),
+            headers: IdentityHeaders::new("x-auth-user", Some("x-auth-via")).unwrap(),
+        })
+        .await
+    }
+
+    async fn build(auth: Auth) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let script = fake_script(
+            dir.path(),
+            &format!(
+                "echo \"==> $1 $2\"\necho done\nmkdir -p {s}/$1 && echo \"$2\" > {s}/$1/current\n",
+                s = state_dir.display()
+            ),
+        );
+        let github = FakeGithub::start().await;
+        let state = AppState {
+            apps: "slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite"
+                .parse()
+                .unwrap(),
+            releases: Releases::new(reqwest::Client::new(), &github.url),
+            deployer: Deployer::new(
+                Db::open_in_memory().unwrap(),
+                vec![script.display().to_string()],
+                state_dir,
+                Duration::from_secs(10),
+            ),
+        };
+        Self {
+            router: app(state.clone(), auth, None),
+            github,
+            state,
+            dir,
+        }
+    }
+
+    /// Pretends the install script last installed `tag` for `app`.
+    pub fn set_current(&self, app: &str, tag: &str) {
+        let dir = self.dir.path().join("state").join(app);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("current"), format!("{tag}\n")).unwrap();
+    }
+
+    pub async fn get(&self, uri: &str) -> (StatusCode, Value) {
+        self.request_with(Method::GET, uri, None, &[]).await
+    }
+
+    pub async fn post(&self, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.request_with(Method::POST, uri, body, &[]).await
+    }
+
+    pub async fn request_with(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let req = match body {
+            Some(b) => req
+                .header("content-type", "application/json")
+                .body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    /// Waits for a deploy to end and returns `GET /api/deploys/{id}`.
+    pub async fn wait_for_end(&self, id: i64) -> Value {
+        wait_for_end(&self.state.deployer, id).await;
+        self.get(&format!("/api/deploys/{id}")).await.1
+    }
+}

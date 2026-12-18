@@ -1,0 +1,312 @@
+//! The JSON API the web app uses.
+//!
+//! - `GET /api/apps`: each app with what runs, what GitHub has, and its last deploy.
+//! - `POST /api/apps/{app}/refresh`: ask GitHub again now.
+//! - `POST /api/apps/{app}/deploy` with `{"release": "main-90aac0b"}`: start a deploy.
+//! - `GET /api/deploys?app=slate&limit=50`: the history, newest first.
+//! - `GET /api/deploys/{id}?after=12`: one deploy and its log lines after line 12.
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+
+use crate::AppState;
+use crate::auth::Caller;
+use crate::deploy::{Deploy, Kind, Line};
+use crate::error::{ApiError, ApiResult};
+use crate::releases::Release;
+
+/// GitHub is asked at most this often per app from the Refresh button.
+const REFRESH_EVERY_MS: i64 = 15_000;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/me", get(me))
+        .route("/api/apps", get(list_apps))
+        .route("/api/apps/{app}/refresh", post(refresh))
+        .route("/api/apps/{app}/deploy", post(deploy))
+        .route("/api/deploys", get(history))
+        .route("/api/deploys/{id}", get(one_deploy))
+}
+
+async fn me(caller: Caller) -> Json<Caller> {
+    Json(caller)
+}
+
+/// One app as the page shows it.
+#[derive(Debug, Serialize)]
+pub struct AppView {
+    name: String,
+    repo: String,
+    /// The release the install script last installed; `null` until otto's
+    /// first deploy of this app.
+    current: Option<String>,
+    /// GitHub's newest installable release.
+    latest: Option<Release>,
+    /// Newest first, for rolling back.
+    releases: Vec<Release>,
+    checked_at: Option<i64>,
+    check_error: Option<String>,
+    /// The app's newest deploy, running or not.
+    last_deploy: Option<Deploy>,
+}
+
+async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
+    let app = state
+        .apps
+        .get(name)
+        .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?;
+    let check = state.releases.get(&app.name);
+    let last_deploy = state
+        .deployer
+        .history(Some(app.name.clone()), 1)
+        .await?
+        .into_iter()
+        .next();
+    Ok(AppView {
+        name: app.name.clone(),
+        repo: app.repo.clone(),
+        current: state.deployer.current(&app.name),
+        latest: check.releases.first().cloned(),
+        releases: check.releases,
+        checked_at: check.checked_at,
+        check_error: check.error,
+        last_deploy,
+    })
+}
+
+async fn list_apps(_: Caller, State(state): State<AppState>) -> ApiResult<Json<Vec<AppView>>> {
+    let mut out = Vec::new();
+    for app in &state.apps.0 {
+        out.push(view(&state, &app.name).await?);
+    }
+    Ok(Json(out))
+}
+
+async fn refresh(
+    _: Caller,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<AppView>> {
+    let app = state
+        .apps
+        .get(&name)
+        .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?
+        .clone();
+    let recent = state
+        .releases
+        .get(&app.name)
+        .checked_at
+        .is_some_and(|at| crate::now_ms() - at < REFRESH_EVERY_MS);
+    if !recent {
+        state.releases.check(&app).await;
+    }
+    Ok(Json(view(&state, &app.name).await?))
+}
+
+#[derive(Deserialize)]
+struct DeployBody {
+    release: String,
+}
+
+#[derive(Serialize)]
+struct Started {
+    id: i64,
+    kind: &'static str,
+}
+
+async fn deploy(
+    caller: Caller,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<DeployBody>,
+) -> ApiResult<(StatusCode, Json<Started>)> {
+    let app = state
+        .apps
+        .get(&name)
+        .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?
+        .clone();
+    let mut releases = state.releases.get(&app.name).releases;
+    if releases.is_empty() {
+        releases = state.releases.check(&app).await.releases;
+    }
+    // Only a release GitHub lists for this app, never a name typed in.
+    let Some(at) = releases.iter().position(|r| r.tag == body.release) else {
+        return Err(ApiError::BadRequest(format!(
+            "{} has no release {:?} on GitHub that otto can install",
+            app.name, body.release
+        )));
+    };
+    // Older than what runs now (the list is newest first): a rollback.
+    let current = state.deployer.current(&app.name);
+    let running_at = current
+        .as_deref()
+        .and_then(|c| releases.iter().position(|r| r.tag == c));
+    let kind = match running_at {
+        Some(now) if at > now => Kind::Rollback,
+        _ => Kind::Deploy,
+    };
+    let id = state
+        .deployer
+        .start(&app.name, &body.release, kind, &caller.user)
+        .await?;
+    let kind = match kind {
+        Kind::Deploy => "deploy",
+        Kind::Rollback => "rollback",
+    };
+    Ok((StatusCode::ACCEPTED, Json(Started { id, kind })))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    app: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn history(
+    _: Caller,
+    State(state): State<AppState>,
+    Query(q): Query<HistoryQuery>,
+) -> ApiResult<Json<Vec<Deploy>>> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    Ok(Json(state.deployer.history(q.app, limit).await?))
+}
+
+#[derive(Deserialize)]
+struct LinesQuery {
+    after: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct DeployWithLines {
+    deploy: Deploy,
+    lines: Vec<Line>,
+}
+
+async fn one_deploy(
+    _: Caller,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<LinesQuery>,
+) -> ApiResult<Json<DeployWithLines>> {
+    let (deploy, lines) = state
+        .deployer
+        .get(id, q.after.unwrap_or(0))
+        .await?
+        .ok_or_else(|| ApiError::NotFound("no such deploy".into()))?;
+    Ok(Json(DeployWithLines { deploy, lines }))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testutil::TestApp;
+    use axum::http::{Method, StatusCode};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn lists_each_app_with_what_runs_and_what_github_has() {
+        let app = TestApp::new().await;
+        app.github
+            .set_releases("Nikhil-Paleti/slate", &["main-90aac0b", "main-d89888c"]);
+        app.set_current("slate", "main-d89888c");
+        let (code, body) = app.post("/api/apps/slate/refresh", None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["current"], "main-d89888c");
+        assert_eq!(body["latest"]["tag"], "main-90aac0b");
+
+        let (code, body) = app.get("/api/apps").await;
+        assert_eq!(code, StatusCode::OK);
+        let names: Vec<_> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].clone())
+            .collect();
+        assert_eq!(names, [json!("slate"), json!("kite")]);
+        assert_eq!(body[1]["current"], json!(null));
+        assert_eq!(body[1]["latest"], json!(null));
+
+        let (code, _) = app.post("/api/apps/tessera/refresh", None).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn deploys_and_rolls_back_only_releases_github_lists() {
+        let app = TestApp::new().await;
+        app.github
+            .set_releases("Nikhil-Paleti/slate", &["main-90aac0b", "main-d89888c"]);
+        app.set_current("slate", "main-d89888c");
+
+        let (code, body) = app
+            .post(
+                "/api/apps/slate/deploy",
+                Some(json!({"release": "main-1234567"})),
+            )
+            .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+
+        let (code, body) = app
+            .post(
+                "/api/apps/slate/deploy",
+                Some(json!({"release": "main-90aac0b"})),
+            )
+            .await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["kind"], "deploy");
+        let id = body["id"].as_i64().unwrap();
+        let done = app.wait_for_end(id).await;
+        assert_eq!(done["deploy"]["status"], "ok");
+        assert_eq!(done["deploy"]["previous"], "main-d89888c");
+        assert_eq!(done["deploy"]["by_user"], crate::testutil::OWNER);
+        assert_eq!(done["lines"][0]["text"], "==> slate main-90aac0b");
+
+        // The fake script records what it installed, like the real one.
+        let (_, body) = app.get("/api/apps").await;
+        assert_eq!(body[0]["current"], "main-90aac0b");
+        assert_eq!(body[0]["last_deploy"]["id"], id);
+
+        let (code, body) = app
+            .post(
+                "/api/apps/slate/deploy",
+                Some(json!({"release": "main-d89888c"})),
+            )
+            .await;
+        assert_eq!(code, StatusCode::ACCEPTED);
+        assert_eq!(body["kind"], "rollback");
+        app.wait_for_end(body["id"].as_i64().unwrap()).await;
+
+        let (_, history) = app.get("/api/deploys?app=slate").await;
+        let kinds: Vec<_> = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["kind"].clone())
+            .collect();
+        assert_eq!(kinds, [json!("rollback"), json!("deploy")]);
+        let (_, lines) = app.get(&format!("/api/deploys/{id}?after=1")).await;
+        assert_eq!(lines["lines"].as_array().unwrap().len(), 1);
+        let (code, _) = app.get("/api/deploys/999").await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_release_of_another_app_wont_do() {
+        let app = TestApp::new().await;
+        app.github
+            .set_releases("Nikhil-Paleti/slate", &["main-90aac0b"]);
+        app.github.set_releases("Nikhil-Paleti/kite", &[]);
+        let (code, _) = app
+            .post(
+                "/api/apps/kite/deploy",
+                Some(json!({"release": "main-90aac0b"})),
+            )
+            .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, _) = app
+            .request_with(Method::POST, "/api/apps/kite/deploy", Some(json!({})), &[])
+            .await;
+        assert!(code.is_client_error());
+    }
+}
