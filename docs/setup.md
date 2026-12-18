@@ -115,6 +115,51 @@ come up, the script puts the old binary and database back by itself.
 Backups and logs are in `/var/lib/otto-install/<app>/backups` and
 `/var/lib/otto-install/logs` (the newest 5 backups per app are kept).
 
+## Agents (MCP)
+
+otto is also a read-only MCP server at `https://otto.example.com/mcp`, so
+Claude and other agents can see what each app runs, which releases GitHub
+has, the deploy history and each deploy's log, and have otto check GitHub
+again. No tool deploys or rolls back: that stays a press on the page, and
+an agent's token is refused on the page and its API.
+
+`/mcp` sits behind tessera like slate's: Claude's custom connector signs in
+with tessera's OAuth, and a script uses an agent token. otto takes only
+the owner, and only as an agent. To turn it on:
+
+1. Add `https://otto.example.com` to `TESSERA_MCP_RESOURCES` in tessera's
+   env file (comma-separated, next to slate's), then restart tessera:
+
+   ```sh
+   sudo systemctl restart tessera
+   ```
+
+2. Replace otto's site in the server's Caddyfile with the one in
+   `deploy/Caddyfile`: it adds the `/.well-known/oauth-protected-resource*`
+   and `/mcp` blocks above the catch-all `handle`. Then:
+
+   ```sh
+   sudo caddy validate --config /etc/caddy/Caddyfile
+   sudo systemctl restart caddy
+   ```
+
+3. Check it from the server. Without a token tessera turns it away, and
+   the discovery document names tessera:
+
+   ```sh
+   curl -s -o /dev/null -w '%{http_code}\n' -X POST https://otto.example.com/mcp   # 401
+   curl -s https://otto.example.com/.well-known/oauth-protected-resource/mcp
+   ```
+
+4. In Claude, add a custom connector with the URL
+   `https://otto.example.com/mcp` and sign in with your passkey when tessera
+   asks. Ask it "what does slate run, and is there a newer release?"
+
+For a script, make a token on tessera's admin site for
+`https://otto.example.com` and send it as `Authorization: Bearer tsr_…`.
+It has to be read-write: every MCP call is a POST, and tessera lets a read
+token send only GETs. otto still offers it nothing that writes.
+
 ## Adding an app later
 
 1. Install it by hand once, with its own user, service and Caddy site.
