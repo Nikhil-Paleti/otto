@@ -27,7 +27,7 @@ LoadCredential=proxy-secret:/etc/otto/proxy-secret
 Environment=OTTO_PROXY_SECRET_FILE=%d/proxy-secret
 Environment=OTTO_USER_HEADER=X-Tessera-User
 Environment=OTTO_VIA_HEADER=X-Tessera-Via
-Environment=OTTO_APPS=slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite
+Environment=OTTO_APPS=slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite,otto=Nikhil-Paleti/otto
 Restart=on-failure
 RestartSec=2
 

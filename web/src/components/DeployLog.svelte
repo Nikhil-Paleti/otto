@@ -46,7 +46,13 @@
         }
       } catch (e) {
         if (stopped) return;
-        problem = e instanceof Error ? e.message : String(e);
+        // otto installing itself restarts, and answers nothing for a moment.
+        problem =
+          deploy?.app === 'otto' && deploy.status === 'running'
+            ? 'otto is restarting to install itself; the log carries on when it’s back.'
+            : e instanceof Error
+              ? e.message
+              : String(e);
       }
       timer = setTimeout(poll, 1000);
     }

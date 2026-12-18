@@ -1,7 +1,7 @@
 # otto
 
 **One button to deploy my apps.** otto is a small web page on my server.
-It lists each app (slate, kite) with the version the server runs and the
+It lists each app (slate, kite, and otto itself) with the version the server runs and the
 newest release on GitHub, and a press of Deploy installs that release:
 download, check, back up, swap, restart, health check, and roll back by
 itself if the new version doesn't come up. There's a live log while it
@@ -18,16 +18,23 @@ app built on [mica](https://github.com/Nikhil-Paleti/mica).
    tagged `main-<commit>` with a sha256 checksum beside it.
 2. otto asks GitHub for each app's releases every 10 minutes (and when you
    press Check GitHub). It needs no token: the repositories are public.
-3. Deploy runs `sudo -n /usr/local/sbin/otto-install <app> <release>`.
+3. Deploy runs `sudo -n /usr/local/sbin/otto-install <app> <release> <run>`.
    That root-owned script ([deploy/otto-install](deploy/otto-install)) is
    the only thing otto can do as root. It takes only an app it knows and a
    `main-<commit>` tag, downloads that release from the app's own
    repository, checks the checksum, then stops the app, backs up its binary
    and database (with the WAL), swaps the binary, starts the app and waits
    for `/healthz`. If anything after the stop fails, it puts the old binary
-   and database back. It runs as its own systemd unit, so it finishes even
-   if otto restarts.
-4. otto keeps every line the script prints and shows it live.
+   and database back. It runs as its own systemd unit and returns at once,
+   so it finishes even if otto restarts.
+4. The unit writes its output to `/var/lib/otto-install/runs/<run>/log`
+   and, at the end, its exit code to `result.json` beside it. otto reads
+   that folder, keeps every line and shows it live. When otto starts and a
+   deploy was still running, it picks that run up again.
+5. That is how otto deploys itself: the install stops otto, swaps it,
+   starts it, checks its `/healthz` and puts the old otto back if the new
+   one doesn't come up. The page loses otto for a few seconds and then
+   carries on with the log.
 
 Config, secrets, Caddy and anything a release needs changed by hand are
 never part of a deploy.
@@ -46,7 +53,8 @@ cargo run -- --dev me --install "$PWD/scripts/fake-install.sh" --state-dir /tmp/
 ```
 
 Then open http://127.0.0.1:8003. `--dev` skips login (debug builds only).
-`scripts/fake-install.sh` prints what a deploy would and changes nothing.
+`scripts/fake-install.sh` writes what a deploy would print into a run
+folder under `/tmp/otto-state` and changes nothing else.
 
 Checks:
 
