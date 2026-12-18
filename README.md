@@ -7,6 +7,10 @@ download, check, back up, swap, restart, health check, and roll back by
 itself if the new version doesn't come up. There's a live log while it
 runs, a history afterwards, and Rollback to any recent release.
 
+Agents can look too: otto is a read-only MCP server at `/mcp`, for what
+each app runs, its releases, and each deploy's history and log. Deploys
+stay a press on the page.
+
 One Rust binary and a SQLite file, behind Caddy and
 [tessera](https://github.com/Nikhil-Paleti/tessera)'s login, with a web
 app built on [mica](https://github.com/Nikhil-Paleti/mica).

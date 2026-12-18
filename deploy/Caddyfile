@@ -8,10 +8,39 @@
 # that caddy.service loads (root-only), the same file that holds slate's.
 #
 # tessera opens only sites listed in TESSERA_APPS, so add
-# https://otto.example.com there too.
+# https://otto.example.com there too. For agents on /mcp, also add it to
+# TESSERA_MCP_RESOURCES.
 
 otto.example.com {
 	encode zstd gzip
+
+	# MCP clients find tessera, their OAuth server, here.
+	handle /.well-known/oauth-protected-resource* {
+		reverse_proxy 127.0.0.1:7000
+	}
+
+	# otto's read-only MCP server: bearer tokens only (a Claude connector
+	# through tessera's OAuth, or an agent token), no cookies. otto takes
+	# only the owner's agents here, and refuses them everywhere else.
+	handle /mcp {
+		route {
+			# Drop any identity headers the client sent, then ask tessera.
+			request_header -X-Tessera-*
+			request_header -X_Tessera_*
+			request_header -X-Tessera_*
+			request_header -X_Tessera-*
+			forward_auth 127.0.0.1:7000 {
+				uri /verify/mcp
+				copy_headers X-Tessera-User X-Tessera-Via X-Tessera-Token X-Tessera-Scope
+			}
+		}
+		reverse_proxy 127.0.0.1:8003 {
+			header_up X-Otto-Proxy-Secret {$OTTO_PROXY_SECRET}
+			# otto never needs the token or any cookie itself.
+			header_up -Authorization
+			header_up -Cookie
+		}
+	}
 
 	handle {
 		import tessera
