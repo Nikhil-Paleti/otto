@@ -1,0 +1,16 @@
+/*
+ * otto's look comes from mica (github:Nikhil-Paleti/mica). This file holds
+ * the page basics and the few sizes that belong to otto's own layout.
+ */
+
+@import 'mica/tokens.css';
+@import 'mica/base.css';
+@import 'mica/prose.css';
+
+:root {
+  --page-width: 720px;
+}
+
+body {
+  margin: 0;
+}
