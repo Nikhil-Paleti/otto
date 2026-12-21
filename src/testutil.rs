@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{Method, Request, StatusCode};
 use axum::routing::get;
 use http_body_util::BodyExt;
@@ -23,7 +23,8 @@ use crate::{AppState, app};
 pub const OWNER: &str = "Nikhil";
 pub const PROXY_SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-/// Each repository's release tags, newest first; `None` answers 404.
+/// Each repository's release tags, newest first; `None` answers 404. The
+/// fake lists them as GitHub does, by tag name, so not newest first.
 type Repos = Arc<Mutex<HashMap<String, Option<Vec<String>>>>>;
 
 /// GitHub's releases API for a few repositories, on a local port.
@@ -60,33 +61,53 @@ impl FakeGithub {
 async fn releases(
     State(repos): State<Repos>,
     UrlPath((owner, repo)): UrlPath<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> (StatusCode, axum::Json<Value>) {
     let app = repo.clone();
-    match repos.lock().unwrap().get(&format!("{owner}/{repo}")) {
-        Some(Some(tags)) => {
-            let list = tags
-                .iter()
-                .map(|t| {
-                    json!({
-                        "tag_name": t,
-                        "name": format!("Release {t}"),
-                        "draft": false,
-                        "published_at": "2026-12-17T10:00:00Z",
-                        "html_url": format!("https://github.com/{owner}/{repo}/releases/tag/{t}"),
-                        "assets": [
-                            {"name": format!("{app}-x86_64-linux-musl")},
-                            {"name": format!("{app}-x86_64-linux-musl.sha256")},
-                        ],
-                    })
-                })
-                .collect();
-            (StatusCode::OK, axum::Json(Value::Array(list)))
-        }
-        _ => (
+    let Some(Some(tags)) = repos
+        .lock()
+        .unwrap()
+        .get(&format!("{owner}/{repo}"))
+        .cloned()
+    else {
+        return (
             StatusCode::NOT_FOUND,
             axum::Json(json!({"message": "Not Found"})),
-        ),
-    }
+        );
+    };
+    // The first tag is the newest: each one is published a minute before
+    // the one ahead of it.
+    let mut list: Vec<(String, String)> = tags
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let m = 24 * 60 - 1 - i;
+            (t, format!("2026-12-17T{:02}:{:02}:00Z", m / 60, m % 60))
+        })
+        .collect();
+    // GitHub lists releases by tag name, last first, not by date.
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    let num = |k: &str, d: usize| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (per_page, page) = (num("per_page", 30), num("page", 1).max(1));
+    let list = list
+        .into_iter()
+        .skip(per_page * (page - 1))
+        .take(per_page)
+        .map(|(t, published)| {
+            json!({
+                "tag_name": t,
+                "name": format!("Release {t}"),
+                "draft": false,
+                "published_at": published,
+                "html_url": format!("https://github.com/{owner}/{repo}/releases/tag/{t}"),
+                "assets": [
+                    {"name": format!("{app}-x86_64-linux-musl")},
+                    {"name": format!("{app}-x86_64-linux-musl.sha256")},
+                ],
+            })
+        })
+        .collect();
+    (StatusCode::OK, axum::Json(Value::Array(list)))
 }
 
 /// Writes an executable shell script with `body` into `dir`.
