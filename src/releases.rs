@@ -1,9 +1,12 @@
-//! What GitHub has released for each app. otto asks GitHub's API for the
-//! newest releases every few minutes (and when you press Refresh), keeps
-//! only the ones it can install, and remembers the answer in memory.
+//! What GitHub has released for each app. otto reads every release of each
+//! app every few minutes (and when you press Refresh), keeps only the ones it
+//! can install, newest first by publish date, and remembers the answer in
+//! memory. GitHub's own list isn't newest first, so otto can't just take the
+//! first page.
 //!
 //! Only public repositories: otto sends no token. GitHub lets a server ask
-//! 60 times an hour without one, and two apps every ten minutes is 12.
+//! 60 times an hour without one. Each check asks once per 100 releases, so
+//! three apps with under 100 releases each, every ten minutes, is 18.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -19,6 +22,13 @@ pub const GITHUB_API: &str = "https://api.github.com";
 
 /// How many releases otto keeps per app: enough to roll back a few.
 const KEEP: usize = 20;
+
+/// Releases per page, the most GitHub gives.
+const PER_PAGE: usize = 100;
+
+/// Pages otto reads at most per check, so a huge repository can't use up
+/// GitHub's hourly allowance.
+const MAX_PAGES: usize = 10;
 
 /// A release otto can install.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -128,7 +138,36 @@ struct GhAsset {
 }
 
 async fn fetch(http: &reqwest::Client, api: &str, app: &App) -> anyhow::Result<Vec<Release>> {
-    let url = format!("{api}/repos/{}/releases?per_page=50", app.repo);
+    let mut all = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let batch = fetch_page(http, api, app, page).await?;
+        let last = batch.len() < PER_PAGE;
+        all.extend(batch);
+        if last {
+            break;
+        }
+        if page == MAX_PAGES {
+            tracing::warn!(
+                app = app.name,
+                pages = MAX_PAGES,
+                "read the most pages otto reads; older releases were left out"
+            );
+        }
+    }
+    Ok(installable(&app.name, all))
+}
+
+/// One page of the app's releases, in GitHub's order.
+async fn fetch_page(
+    http: &reqwest::Client,
+    api: &str,
+    app: &App,
+    page: usize,
+) -> anyhow::Result<Vec<GhRelease>> {
+    let url = format!(
+        "{api}/repos/{}/releases?per_page={PER_PAGE}&page={page}",
+        app.repo
+    );
     let res = http
         .get(&url)
         .header("accept", "application/vnd.github+json")
@@ -148,21 +187,27 @@ async fn fetch(http: &reqwest::Client, api: &str, app: &App) -> anyhow::Result<V
     if !status.is_success() {
         anyhow::bail!("GitHub answered {status}");
     }
-    let all: Vec<GhRelease> = res.json().await.context("reading GitHub's answer")?;
-    Ok(installable(&app.name, all))
+    res.json().await.context("reading GitHub's answer")
 }
 
 /// The releases otto can install: published, tagged `main-<hash>`, with the
-/// binary and its checksum attached. Newest first, as GitHub lists them.
+/// binary and its checksum attached. Newest first by publish date, whatever
+/// order GitHub listed them in.
 fn installable(app: &str, all: Vec<GhRelease>) -> Vec<Release> {
     let binary = asset_name(app);
     let checksum = format!("{binary}.sha256");
-    all.into_iter()
+    let mut ok: Vec<GhRelease> = all
+        .into_iter()
         .filter(|r| !r.draft && is_release_tag(&r.tag_name))
         .filter(|r| {
             let has = |n: &str| r.assets.iter().any(|a| a.name == n);
             has(&binary) && has(&checksum)
         })
+        .collect();
+    // GitHub writes every time in UTC with a Z, so the text sorts as the
+    // time does. A release with no date goes last.
+    ok.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    ok.into_iter()
         .take(KEEP)
         .map(|r| Release {
             title: r
@@ -210,6 +255,57 @@ mod tests {
             got[1].title, "main-ddddddd",
             "a blank name falls back to the tag"
         );
+    }
+
+    #[test]
+    fn newest_first_by_publish_date_whatever_githubs_order() {
+        let assets = serde_json::json!([
+            {"name": "slate-x86_64-linux-musl"},
+            {"name": "slate-x86_64-linux-musl.sha256"}
+        ]);
+        // As GitHub lists them: by tag name, last first.
+        let all = gh(serde_json::json!([
+            {"tag_name": "main-ff6cae1", "published_at": "2026-12-21T00:21:33Z",
+             "html_url": "https://x/1", "assets": assets},
+            {"tag_name": "main-f9f3fbc", "published_at": "2026-12-21T05:22:31Z",
+             "html_url": "https://x/2", "assets": assets},
+            {"tag_name": "main-aaaaaaa", "html_url": "https://x/3", "assets": assets},
+            {"tag_name": "main-6910134", "published_at": "2026-12-21T05:48:09Z",
+             "html_url": "https://x/4", "assets": assets}
+        ]));
+        let tags: Vec<_> = installable("slate", all)
+            .into_iter()
+            .map(|r| r.tag)
+            .collect();
+        assert_eq!(
+            tags,
+            [
+                "main-6910134",
+                "main-f9f3fbc",
+                "main-ff6cae1",
+                "main-aaaaaaa"
+            ],
+            "newest first, and a release with no date last"
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_every_page_to_find_the_newest() {
+        let gh = FakeGithub::start().await;
+        let releases = Releases::new(reqwest::Client::new(), &gh.url);
+        let slate = App {
+            name: "slate".into(),
+            repo: "Nikhil-Paleti/slate".into(),
+        };
+        // 150 releases, newest first. GitHub lists by tag name, so the
+        // newest few, with the lowest tags, are on the second page.
+        let tags: Vec<String> = (0..150).map(|n| format!("main-{n:07x}")).collect();
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        gh.set_releases("Nikhil-Paleti/slate", &tags);
+        let c = releases.check(&slate).await;
+        assert!(c.error.is_none());
+        let got: Vec<_> = c.releases.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(got, tags[..KEEP]);
     }
 
     #[tokio::test]
