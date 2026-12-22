@@ -11,7 +11,7 @@
 //! once. The unit writes its output to `<state dir>/runs/<run>/log` and,
 //! once that is complete, `<state dir>/runs/<run>/result.json` with its
 //! exit code: 0 installed, 10 rolled back, 11 couldn't roll back, 12
-//! refused before changing anything. otto reads that folder, so an install
+//! refused before changing anything, 13 the build failed. otto reads that folder, so an install
 //! carries on while otto restarts, and otto picks it up again when it
 //! comes back. That is what lets otto install itself.
 //!
@@ -62,18 +62,21 @@ pub struct Line {
     pub text: String,
 }
 
-/// Whether a deploy moves forward or back to an older release.
+/// Whether a deploy moves forward, back to an older release, or puts live
+/// what the server first builds itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Deploy,
     Rollback,
+    Build,
 }
 
 impl Kind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Kind::Deploy => "deploy",
             Kind::Rollback => "rollback",
+            Kind::Build => "build",
         }
     }
 }
@@ -214,17 +217,23 @@ impl Deployer {
             app.to_owned(),
             release.to_owned(),
             self.current(app),
-            kind.as_str(),
+            // A build is stored as a deploy with `built` set.
+            if kind == Kind::Rollback {
+                "rollback"
+            } else {
+                "deploy"
+            },
             user.to_owned(),
             started_at,
+            kind == Kind::Build,
         );
         let inserted = self
             .db
             .call(move |c| {
                 c.execute(
-                    "INSERT INTO deploys (app, release, previous, kind, by_user, started_at, status) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running')",
-                    params![row.0, row.1, row.2, row.3, row.4, row.5],
+                    "INSERT INTO deploys (app, release, previous, kind, by_user, started_at, status, built) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7)",
+                    params![row.0, row.1, row.2, row.3, row.4, row.5, row.6],
                 )?;
                 Ok(c.last_insert_rowid())
             })
@@ -249,7 +258,7 @@ impl Deployer {
         let (app, release) = (app.to_owned(), release.to_owned());
         let run = run_id(id, started_at);
         tokio::spawn(async move {
-            match this.launch(id, &app, &release, &run).await {
+            match this.launch(id, kind, &app, &release, &run).await {
                 Ok(()) => this.spawn_follow(id, run, started_at, app, release),
                 Err((status, code)) => this.end(id, &app, &release, status, code).await,
             }
@@ -262,12 +271,14 @@ impl Deployer {
     async fn launch(
         &self,
         id: i64,
+        kind: Kind,
         app: &str,
         release: &str,
         run: &str,
     ) -> Result<(), (&'static str, Option<i32>)> {
         let child = Command::new(&self.command[0])
             .args(&self.command[1..])
+            .args((kind == Kind::Build).then_some("--build"))
             .args([app, release, run])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -474,6 +485,27 @@ impl Deployer {
             .await
     }
 
+    /// When the server started building what `app` runs now, as GitHub
+    /// writes times; `None` when `current` came from a release or by hand.
+    pub async fn built_at(&self, app: &str, current: &str) -> anyhow::Result<Option<String>> {
+        let (app, current) = (app.to_owned(), current.to_owned());
+        self.db
+            .call(move |c| {
+                let newest = c
+                    .query_row(
+                        "SELECT built, release, strftime('%Y-%m-%dT%H:%M:%SZ', started_at / 1000, 'unixepoch') \
+                         FROM deploys WHERE app = ?1 AND status = 'ok' ORDER BY id DESC LIMIT 1",
+                        [app],
+                        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                Ok(newest
+                    .filter(|(built, release, _)| *built && *release == current)
+                    .map(|(_, _, at)| at))
+            })
+            .await
+    }
+
     /// One deploy and the lines it printed after `after`.
     pub async fn get(&self, id: i64, after: i64) -> anyhow::Result<Option<(Deploy, Vec<Line>)>> {
         self.db
@@ -508,20 +540,29 @@ impl Deployer {
 }
 
 const COLUMNS: &str =
-    "id, app, release, previous, kind, by_user, started_at, finished_at, status, exit_code";
+    "id, app, release, previous, kind, by_user, started_at, finished_at, status, exit_code, built";
 
 fn deploy_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Deploy> {
+    let (mut kind, mut status): (String, String) = (r.get(4)?, r.get(8)?);
+    let exit_code = r.get(9)?;
+    if r.get(10)? {
+        kind = Kind::Build.as_str().into();
+    }
+    // Stored as refused, since both changed nothing.
+    if status == "refused" && exit_code == Some(BUILD_FAILED) {
+        status = "build_failed".into();
+    }
     Ok(Deploy {
         id: r.get(0)?,
         app: r.get(1)?,
         release: r.get(2)?,
         previous: r.get(3)?,
-        kind: r.get(4)?,
+        kind,
         by_user: r.get(5)?,
         started_at: r.get(6)?,
         finished_at: r.get(7)?,
-        status: r.get(8)?,
-        exit_code: r.get(9)?,
+        status,
+        exit_code,
     })
 }
 
@@ -532,13 +573,16 @@ fn run_id(id: i64, started_at: i64) -> String {
     format!("{id}-{started_at}")
 }
 
-/// What the script's exit code means.
+/// The script's exit code when the build failed.
+const BUILD_FAILED: i64 = 13;
+
+/// What the script's exit code means, as stored.
 fn status_of(code: Option<i32>) -> &'static str {
     match code {
         Some(0) => "ok",
         Some(10) => "rolled_back",
         Some(11) => "broken",
-        Some(12) => "refused",
+        Some(12 | 13) => "refused",
         _ => "failed",
     }
 }
@@ -614,6 +658,22 @@ mod tests {
 
     fn texts(lines: &[Line]) -> Vec<&str> {
         lines.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_has_its_own_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_install(dir.path(), dir.path(), "exit 13");
+        let d = deployer(&script, dir.path());
+        let id = d
+            .start("website", "main-90aac0b", Kind::Build, "n")
+            .await
+            .unwrap();
+        let (deploy, _) = wait_for_end(&d, id).await;
+        assert_eq!(
+            (deploy.kind.as_str(), deploy.status.as_str()),
+            ("build", "build_failed")
+        );
     }
 
     #[tokio::test]

@@ -4,8 +4,9 @@
 # OTTO_STATE_DIR (/tmp/otto-state by default), returns, and in the
 # background prints what a deploy would into the run's log, sleeping a
 # little between steps, then writes the run's result.json and the app's
-# current release. It changes nothing else.
+# current release. A build looks like a deploy. It changes nothing else.
 #   cargo run -- --dev me --install "$PWD/scripts/fake-install.sh" --state-dir /tmp/otto-state
+[ "$1" = --build ] && shift
 app=$1
 release=$2
 run=$3

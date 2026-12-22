@@ -70,7 +70,7 @@
   });
 </script>
 
-<Panel title={deploy ? `${deploy.app} ${deploy.kind === 'rollback' ? 'rollback' : 'deploy'}` : 'Deploy'} {onclose}>
+<Panel title={deploy ? `${deploy.app} ${deploy.kind}` : 'Deploy'} {onclose}>
   {#if deploy}
     <div class="meta">
       <Badge color={STATUS[deploy.status].badge}>{STATUS[deploy.status].label}</Badge>

@@ -7,7 +7,7 @@
   import GithubToken from './components/GithubToken.svelte';
   import History from './components/History.svelte';
   import { api, ApiError } from './lib/api';
-  import { shortTag, STATUS, whatHappens } from './lib/status';
+  import { shortTag, STATUS, whatBuildingDoes, whatHappens } from './lib/status';
   import type { AppView, Deploy, Release, TokenStatus } from './lib/types';
 
   let apps = $state<AppView[] | null>(null);
@@ -22,6 +22,9 @@
   // A deploy or rollback waiting for a yes.
   let asking = $state<{ app: AppView; release: Release; kind: 'deploy' | 'rollback' } | null>(null);
   let confirmOpen = $state(false);
+  // A build on the server waiting for a yes.
+  let building = $state<AppView | null>(null);
+  let buildOpen = $state(false);
 
   const busy = $derived(apps?.some((a) => a.last_deploy?.status === 'running') ?? false);
 
@@ -66,16 +69,19 @@
     confirmOpen = true;
   }
 
-  async function go() {
-    if (!asking) return;
-    const { app, release } = asking;
+  async function start(ask: () => Promise<{ id: number }>) {
     try {
-      const started = await api.deploy(app.name, release.tag);
+      const started = await ask();
       watching = started.id;
       await load();
     } catch (e) {
       toast(failed(e), { tone: 'problem' });
     }
+  }
+
+  function askBuild(app: AppView) {
+    building = app;
+    buildOpen = true;
   }
 
   async function refresh(app: AppView) {
@@ -123,7 +129,7 @@
   {:else}
     <section class="apps">
       {#each apps as app (app.name)}
-        <AppCard {app} {busy} refreshing={refreshing === app.name} ondeploy={ask} onrefresh={refresh} onopen={(id) => (watching = id)} />
+        <AppCard {app} {busy} refreshing={refreshing === app.name} ondeploy={ask} onbuild={askBuild} onrefresh={refresh} onopen={(id) => (watching = id)} />
       {/each}
     </section>
 
@@ -154,7 +160,18 @@
     description={whatHappens(asking.app, asking.release)}
     confirm={asking.kind === 'rollback' ? 'Roll back' : 'Deploy'}
     tone="primary"
-    onconfirm={go}
+    onconfirm={() => start(() => api.deploy(asking!.app.name, asking!.release.tag))}
+  />
+{/if}
+
+{#if building}
+  <ConfirmDialog
+    bind:open={buildOpen}
+    title={`Build ${building.name} on the server and deploy it?`}
+    description={whatBuildingDoes(building)}
+    confirm="Build and deploy"
+    tone="primary"
+    onconfirm={() => start(() => api.build(building!.name))}
   />
 {/if}
 

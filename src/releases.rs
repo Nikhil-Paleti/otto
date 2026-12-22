@@ -111,6 +111,30 @@ impl Releases {
         }
     }
 
+    /// The newest commit on `app`'s main branch: 40 hex digits.
+    pub async fn newest_commit(&self, app: &App) -> anyhow::Result<String> {
+        let token = self.token_for(&app.name)?;
+        let url = format!("{}/repos/{}/commits/main", self.api, app.repo);
+        let sha = ask(
+            &self.http,
+            &url,
+            "application/vnd.github.sha",
+            app,
+            token.as_ref(),
+        )
+        .await?
+        .text()
+        .await
+        .context("reading GitHub's answer")?;
+        let sha = sha.trim();
+        anyhow::ensure!(
+            sha.len() == 40 && is_release_tag(&format!("main-{sha}")),
+            "GitHub didn't say what {}'s newest commit is",
+            app.repo
+        );
+        Ok(sha.to_owned())
+    }
+
     /// Whether `token` can read `app`'s releases, asked of GitHub.
     pub async fn try_token(&self, app: &App, token: &GithubToken) -> anyhow::Result<()> {
         fetch_page(&self.http, &self.api, app, Some(token), 1)
@@ -224,12 +248,25 @@ async fn fetch_page(
         "{api}/repos/{}/releases?per_page={PER_PAGE}&page={page}",
         app.repo
     );
-    let mut req = http.get(&url);
+    let res = ask(http, &url, "application/vnd.github+json", app, token).await?;
+    res.json().await.context("reading GitHub's answer")
+}
+
+/// Asks GitHub's API about `app`, and says in words for the page what went
+/// wrong if it won't answer.
+async fn ask(
+    http: &reqwest::Client,
+    url: &str,
+    accept: &str,
+    app: &App,
+    token: Option<&GithubToken>,
+) -> anyhow::Result<reqwest::Response> {
+    let mut req = http.get(url);
     if let Some(token) = token {
         req = req.header(reqwest::header::AUTHORIZATION, token.header());
     }
     let res = req
-        .header("accept", "application/vnd.github+json")
+        .header("accept", accept)
         .header("x-github-api-version", "2022-11-28")
         .timeout(Duration::from_secs(20))
         .send()
@@ -255,7 +292,7 @@ async fn fetch_page(
     if !status.is_success() {
         anyhow::bail!("GitHub answered {status}");
     }
-    res.json().await.context("reading GitHub's answer")
+    Ok(res)
 }
 
 /// The releases otto can install: published, tagged `main-<hash>`, with the

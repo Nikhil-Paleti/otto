@@ -37,14 +37,23 @@ pub struct FakeGithub {
     pub url: String,
     repos: Repos,
     private: Private,
+    /// Each repository's newest commit on main.
+    heads: Private,
 }
 
 impl FakeGithub {
     pub async fn start() -> Self {
         let repos: Repos = Arc::default();
         let private: Private = Arc::default();
+        let heads: Private = Arc::default();
+        let h = heads.clone();
+        let head = move |UrlPath((owner, repo)): UrlPath<(String, String)>| async move {
+            let head = h.lock().unwrap().get(&format!("{owner}/{repo}")).cloned();
+            head.ok_or(StatusCode::NOT_FOUND)
+        };
         let router = Router::new()
             .route("/repos/{owner}/{repo}/releases", get(releases))
+            .route("/repos/{owner}/{repo}/commits/main", get(head))
             .with_state((repos.clone(), private.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -53,7 +62,15 @@ impl FakeGithub {
             url,
             repos,
             private,
+            heads,
         }
+    }
+
+    pub fn set_head(&self, repo: &str, commit: &str) {
+        self.heads
+            .lock()
+            .unwrap()
+            .insert(repo.into(), commit.into());
     }
 
     /// Only `token` reads the repository from now on.
@@ -162,7 +179,9 @@ pub fn fake_install(dir: &Path, state: &Path, body: &str) -> PathBuf {
     fake_script(
         dir,
         &format!(
-            r#"run="{state}/runs/$3"
+            r#"mode=
+if [ "$1" = --build ]; then mode="$1 "; shift; fi
+run="{state}/runs/$3"
 mkdir -p "$run" || exit 12
 (
   ( {body}
@@ -231,7 +250,7 @@ impl TestApp {
             dir.path(),
             &state_dir,
             &format!(
-                "echo \"==> $1 $2\"\necho done\nmkdir -p {s}/$1 && echo \"$2\" > {s}/$1/current\n",
+                "echo \"==> $mode$1 $2\"\necho done\nmkdir -p {s}/$1 && echo \"$2\" > {s}/$1/current\n",
                 s = state_dir.display()
             ),
         );
@@ -255,6 +274,11 @@ impl TestApp {
                 Duration::from_secs(10),
             )
             .poll_every(Duration::from_millis(10)),
+            builds: Arc::new(if private_kite {
+                ["kite".to_owned()].into()
+            } else {
+                Default::default()
+            }),
         };
         Self {
             router: app(state.clone(), auth, None),

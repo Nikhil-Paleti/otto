@@ -15,6 +15,8 @@ function app(current: string | null, tags: string[]): AppView {
     checked_at: null,
     check_error: null,
     last_deploy: null,
+    can_build: false,
+    built_at: null,
   };
 }
 
@@ -39,6 +41,24 @@ describe('status', () => {
     expect(rollbackTarget(app('main-aaaaaaa', ['main-bbbbbbb', 'main-aaaaaaa']))).toBeNull();
     expect(rollbackTarget(app(null, ['main-bbbbbbb', 'main-aaaaaaa']))).toBeNull();
     expect(rollbackTarget(app('main-zzzzzzz', ['main-bbbbbbb']))).toBeNull();
+  });
+
+  it('knows a build from releases before and after it', () => {
+    const a = app('main-ccccccc', ['main-bbbbbbb', 'main-aaaaaaa']);
+    a.built_at = '2026-12-22T06:00:00Z';
+    for (const r of a.releases) r.published_at = '2026-12-22T05:00:00Z';
+    expect(standing(a).label).toBe('Built on the server');
+    expect(canDeployLatest(a)).toBe(false);
+    expect(rollbackTarget(a)?.tag).toBe('main-bbbbbbb');
+
+    a.releases[0]!.published_at = '2026-12-22T07:00:00Z';
+    expect(standing(a).label).toBe('Update ready');
+    expect(canDeployLatest(a)).toBe(true);
+    expect(rollbackTarget(a)?.tag).toBe('main-aaaaaaa');
+
+    const only = { ...app('main-ccccccc', []), built_at: '2026-12-22T06:00:00Z' };
+    expect(standing(only).label).toBe('Built on the server');
+    expect(rollbackTarget(only)).toBeNull();
   });
 
   it('says what a deploy does to an app and to a site', () => {

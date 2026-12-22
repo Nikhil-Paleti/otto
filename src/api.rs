@@ -3,6 +3,7 @@
 //! - `GET /api/apps`: each app with what runs, what GitHub has, and its last deploy.
 //! - `POST /api/apps/{app}/refresh`: ask GitHub again now.
 //! - `POST /api/apps/{app}/deploy` with `{"release": "main-90aac0b"}`: start a deploy.
+//! - `POST /api/apps/{app}/build`: build main's newest commit here, then deploy it.
 //! - `GET /api/github-token`: whether otto has a token, and for which apps.
 //! - `PUT /api/github-token` with `{"token": "github_pat_..."}`: check and keep it.
 //! - `DELETE /api/github-token`: forget it.
@@ -32,6 +33,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/apps", get(list_apps))
         .route("/api/apps/{app}/refresh", post(refresh))
         .route("/api/apps/{app}/deploy", post(deploy))
+        .route("/api/apps/{app}/build", post(build))
         .route(
             "/api/github-token",
             get(token_status).put(save_token).delete(remove_token),
@@ -58,6 +60,11 @@ pub struct AppView {
     releases: Vec<Release>,
     checked_at: Option<i64>,
     check_error: Option<String>,
+    /// Whether the server can build this app itself.
+    can_build: bool,
+    /// When the server built what runs now, if it did; `null` when that
+    /// came from a release.
+    built_at: Option<String>,
     /// The app's newest deploy, running or not.
     last_deploy: Option<Deploy>,
 }
@@ -75,14 +82,21 @@ pub(crate) async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
         .await?
         .into_iter()
         .next();
+    let current = state.deployer.current(&app.name);
+    let built_at = match &current {
+        Some(current) => state.deployer.built_at(&app.name, current).await?,
+        None => None,
+    };
     Ok(AppView {
         name: app.name.clone(),
         repo: app.repo.clone(),
-        current: state.deployer.current(&app.name),
+        current,
         latest: check.releases.first().cloned(),
         releases: check.releases,
         checked_at: check.checked_at,
         check_error: check.error,
+        can_build: state.builds.contains(&app.name),
+        built_at,
         last_deploy,
     })
 }
@@ -160,18 +174,62 @@ async fn deploy(
     let running_at = current
         .as_deref()
         .and_then(|c| releases.iter().position(|r| r.tag == c));
-    let kind = match running_at {
-        Some(now) if at > now => Kind::Rollback,
-        _ => Kind::Deploy,
+    let older = match (running_at, &current) {
+        (Some(now), _) => at > now,
+        // What the server built itself was main's newest commit then, so a
+        // release published before that is older.
+        (None, Some(current)) => {
+            let built_at = state.deployer.built_at(&app.name, current).await?;
+            built_at.is_some_and(|b| releases[at].published_at.as_ref().is_some_and(|p| *p < b))
+        }
+        (None, None) => false,
     };
+    let kind = if older { Kind::Rollback } else { Kind::Deploy };
     let id = state
         .deployer
         .start(&app.name, &body.release, kind, &caller.user)
         .await?;
-    let kind = match kind {
-        Kind::Deploy => "deploy",
-        Kind::Rollback => "rollback",
-    };
+    let kind = kind.as_str();
+    Ok((StatusCode::ACCEPTED, Json(Started { id, kind })))
+}
+
+/// Has the server build main's newest commit and put it live. Which commit
+/// that is comes from GitHub, never from the request, and the install
+/// script asks GitHub again itself.
+async fn build(
+    caller: Caller,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<(StatusCode, Json<Started>)> {
+    let app = state
+        .apps
+        .get(&name)
+        .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?;
+    if !state.builds.contains(&app.name) {
+        return Err(ApiError::BadRequest(format!(
+            "the server doesn't build {}; deploy a release",
+            app.name
+        )));
+    }
+    let commit = state
+        .releases
+        .newest_commit(app)
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    // Named like a release of the same commit.
+    let tag = format!("main-{}", &commit[..7]);
+    if state.deployer.current(&app.name).as_deref() == Some(&tag) {
+        return Err(ApiError::Conflict(format!(
+            "{} already runs main's newest commit, {}",
+            app.name,
+            &commit[..7]
+        )));
+    }
+    let id = state
+        .deployer
+        .start(&app.name, &tag, Kind::Build, &caller.user)
+        .await?;
+    let kind = Kind::Build.as_str();
     Ok((StatusCode::ACCEPTED, Json(Started { id, kind })))
 }
 
@@ -374,6 +432,53 @@ mod tests {
         let (_, apps) = app.get("/api/apps").await;
         let error = apps[1]["check_error"].as_str().unwrap();
         assert!(error.contains("needs a GitHub token"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn builds_mains_newest_commit_once() {
+        const COMMIT: &str = "abcdef1abcdef1abcdef1abcdef1abcdef1abcde";
+        let app = TestApp::with_private_kite().await;
+        app.github
+            .set_releases("Nikhil-Paleti/kite", &["main-90aac0b"]);
+        let (code, _) = app.post("/api/apps/slate/build", None).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "slate isn't built here");
+        let (code, body) = app.post("/api/apps/kite/build", None).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("needs a GitHub token"), "{body}");
+
+        let token = json!({"token": "github_pat_0123456789"});
+        app.github
+            .make_private("Nikhil-Paleti/kite", "github_pat_0123456789");
+        app.request_with(Method::PUT, "/api/github-token", Some(token), &[])
+            .await;
+        app.github.set_head("Nikhil-Paleti/kite", COMMIT);
+        let (code, body) = app.post("/api/apps/kite/build", None).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["kind"], "build");
+        let done = app.wait_for_end(body["id"].as_i64().unwrap()).await;
+        assert_eq!(done["deploy"]["status"], "ok");
+        assert_eq!(done["deploy"]["kind"], "build");
+        assert_eq!(done["deploy"]["release"], "main-abcdef1");
+        assert_eq!(done["lines"][0]["text"], "==> --build kite main-abcdef1");
+
+        let (_, apps) = app.get("/api/apps").await;
+        assert_eq!(apps[1]["current"], "main-abcdef1");
+        assert!(apps[1]["built_at"].is_string() && apps[1]["can_build"] == true);
+        assert_eq!(apps[0]["can_build"], false);
+
+        let (code, body) = app.post("/api/apps/kite/build", None).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+
+        // The release from before is older than what was built.
+        let (_, body) = app
+            .post(
+                "/api/apps/kite/deploy",
+                Some(json!({"release": "main-90aac0b"})),
+            )
+            .await;
+        assert_eq!(body["kind"], "rollback", "{body}");
+        app.wait_for_end(body["id"].as_i64().unwrap()).await;
+        assert_eq!(app.get("/api/apps").await.1[1]["built_at"], json!(null));
     }
 
     #[tokio::test]

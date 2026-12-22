@@ -12,7 +12,10 @@ use rusqlite::Connection;
 /// Schema migrations, applied in order. Index `i` moves the database from
 /// `user_version = i` to `i + 1`. Never edit a migration that has shipped;
 /// add a new one.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_deploys.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_deploys.sql"),
+    include_str!("../migrations/002_builds.sql"),
+];
 
 /// Handle to the database, cheap to clone.
 #[derive(Clone)]

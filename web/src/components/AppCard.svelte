@@ -11,11 +11,12 @@
     busy: boolean;
     refreshing: boolean;
     ondeploy: (app: AppView, release: Release, kind: 'deploy' | 'rollback') => void;
+    onbuild: (app: AppView) => void;
     onrefresh: (app: AppView) => void;
     onopen: (id: number) => void;
   }
 
-  let { app, busy, refreshing, ondeploy, onrefresh, onopen }: Props = $props();
+  let { app, busy, refreshing, ondeploy, onbuild, onrefresh, onopen }: Props = $props();
 
   const stand = $derived(standing(app));
   const back = $derived(rollbackTarget(app));
@@ -62,6 +63,9 @@
       <Button variant="primary" disabled={busy} onclick={() => ondeploy(app, app.latest!, 'deploy')}>
         Deploy {shortTag(app.latest.tag)}
       </Button>
+    {/if}
+    {#if app.can_build}
+      <Button disabled={busy} onclick={() => onbuild(app)}>Build and deploy</Button>
     {/if}
     {#if back}
       <Button disabled={busy} onclick={() => ondeploy(app, back, 'rollback')}>
