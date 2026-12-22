@@ -50,11 +50,15 @@ esac
 F
 fake curl <<'F'
 #!/bin/bash
-out= url=
+echo "curl $*" >>"$ROOT/curl-calls"
+out= url= auth=
 while (($#)); do
-	case $1 in -o) out=$2; shift ;; http*) url=$1 ;; esac
+	case $1 in -o) out=$2; shift ;; -H) [[ $2 != @* ]] || auth=$(cat "${2#@}"); shift ;; http*) url=$1 ;; esac
 	shift
 done
+# The private repository: 404 without the token, as GitHub does.
+private=https://api.github.com/repos/Nikhil-Paleti/nikhil-paleti.github.io/releases
+if [[ $url == "$private"/* && $auth != "Authorization: Bearer $TOKEN" ]]; then exit 22; fi
 case $url in
 https://nikhilpaleti.com/)
 	# Caddy: the live folder's homepage, unless the page says it's broken.
@@ -63,6 +67,17 @@ https://nikhilpaleti.com/)
 	cp "$page" "$out"
 	;;
 */healthz) grep -q healthy "$ROOT/running" 2>/dev/null && echo '{"ok": true}' || exit 22 ;;
+"$private"/tags/*)
+	# A release's files, numbered by where they are in $ROOT/files.
+	rel=${url##*/}
+	[[ -d $ROOT/releases/$rel ]] || exit 22
+	for f in "$ROOT/releases/$rel"/*; do
+		echo "$f" >>"$ROOT/files"
+		jq -n --arg name "${f##*/}" --argjson id "$(wc -l <"$ROOT/files")" '{$name, $id}'
+	done | jq -s '{assets: .}' >"$out"
+	;;
+"$private"/assets/*) cp "$(sed -n "${url##*/}p" "$ROOT/files")" "$out" ;;
+https://github.com/Nikhil-Paleti/nikhil-paleti.github.io/*) exit 22 ;;
 https://github.com/*/releases/download/*)
 	rel=${url#*/releases/download/}
 	[[ -e $ROOT/releases/$rel ]] || exit 22
@@ -87,9 +102,11 @@ sed -e "s|^export PATH=|export PATH=$root/fakebin:|" \
 	-e "s|bin=/usr/local/bin/|bin=$root/bin/|" \
 	-e "s|db=/var/lib/[a-z]*/|db=$root/data/|" \
 	-e "s|=/var/www/|=$root/www/|" \
+	-e "s|^TOKEN_FILE=.*|TOKEN_FILE=$root/token|" \
+	-e "s|'%u %a'|'0 %a'|" \
 	"$here/deploy/otto-install" >"$root/otto-install"
 chmod 755 "$root/otto-install"
-export ROOT=$root
+export ROOT=$root TOKEN=github_pat_pretend0123456789
 
 # A release on the pretend GitHub: a "binary" saying $2, with a checksum.
 release() {
@@ -213,7 +230,8 @@ new_dist() {
 }
 reset_site() {
 	reset
-	rm -rf "$root/www" "$root/caddy-down"
+	rm -rf "$root/www" "$root/caddy-down" "$root/token" "$root/curl-calls"
+	(umask 077 && echo "$TOKEN" >"$root/token")
 	mkdir -p "$www.releases/by-hand"
 	echo "old page" >"$www.releases/by-hand/index.html"
 	ln -s "$www.releases/by-hand" "$www"
@@ -250,6 +268,18 @@ expect "it records what runs" '[[ $(cat "$root/state/website/current") == main-5
 expect "files are plain, readable and dated now" \
 	'[[ $(stat -c %a "$www/blog/index.html" "$www/blog/" | xargs) == "644 755" && $(stat -c %Y "$www/index.html") -gt 1700000000 ]]'
 expect "no service was touched" '! grep -q . "$root/calls" 2>/dev/null'
+expect "the token is in no log, output or command line" \
+	'grep -q "releases/assets/" "$root/curl-calls" && ! grep -rqF "$TOKEN" "$root/curl-calls" "$root/out" "$root/state"'
+
+before_site='rm "$root/token"'
+check_site "refuses a private repository without a token" 12 main-5555555
+before_site='chmod 644 "$root/token"'
+check_site "refuses a token others can read" 12 main-5555555
+before_site='echo github_pat_expired0123456789 >"$root/token"'
+check_site "refuses when GitHub refuses the token" 12 main-5555555
+expect "it says why, without the token" 'grep -q "may have expired" "$root/out" && ! grep -q github_pat "$root/out"'
+expect "nothing changed" "$untouched"
+before_site=
 
 check_site "rolls a site back when its homepage doesn't load" 10 main-6666666
 expect "the live path is back on the old folder, and the new one is gone" "$untouched"
