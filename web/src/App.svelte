@@ -6,7 +6,7 @@
   import DeployLog from './components/DeployLog.svelte';
   import History from './components/History.svelte';
   import { api, ApiError } from './lib/api';
-  import { shortTag, STATUS } from './lib/status';
+  import { shortTag, STATUS, whatHappens } from './lib/status';
   import type { AppView, Deploy, Release } from './lib/types';
 
   let apps = $state<AppView[] | null>(null);
@@ -135,7 +135,7 @@
     title={asking.kind === 'rollback'
       ? `Roll ${asking.app.name} back to ${shortTag(asking.release.tag)}?`
       : `Deploy ${shortTag(asking.release.tag)} to ${asking.app.name}?`}
-    description={`${asking.app.name} stops for a few seconds while its binary is swapped. otto backs up the binary and database first and puts them back by itself if the new one doesn't come up healthy.`}
+    description={whatHappens(asking.app, asking.release)}
     confirm={asking.kind === 'rollback' ? 'Roll back' : 'Deploy'}
     tone="primary"
     onconfirm={go}

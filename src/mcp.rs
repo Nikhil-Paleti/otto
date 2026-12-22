@@ -37,7 +37,8 @@ const INVALID_PARAMS: i64 = -32602;
 
 /// What the server tells a model when it connects.
 const INSTRUCTIONS: &str = "otto deploys the owner's apps to their server from each app's \
-GitHub releases (tags like main-90aac0b, one per commit on main). Through MCP otto only \
+GitHub releases (tags like main-90aac0b, one per commit on main); a release marked site is a \
+static site's files, not a program. Through MCP otto only \
 reads: list_apps shows what each app runs and the newest release GitHub has, get_app lists \
 an app's releases, deploy_history and get_deploy show past and running deploys with their \
 logs, and check_github asks GitHub again. You can't deploy or roll back from here; the owner \

@@ -80,9 +80,16 @@ pub fn is_release_tag(s: &str) -> bool {
     })
 }
 
-/// The release file otto installs for an app, and its checksum beside it.
+/// The release file otto installs for an app that's a program; its checksum
+/// is beside it, named the same with `.sha256`.
 pub fn asset_name(app: &str) -> String {
     format!("{app}-x86_64-linux-musl")
+}
+
+/// The release file for a static site: its built files in one archive, with
+/// a checksum beside it too.
+pub fn site_asset_name(app: &str) -> String {
+    format!("{app}.tar.gz")
 }
 
 #[cfg(test)]
