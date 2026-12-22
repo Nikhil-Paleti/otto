@@ -12,6 +12,10 @@
 # reads that folder, so the install outlives otto, even when the app being
 # installed is otto itself.
 #
+# An app with a private repository (private=1 below) is downloaded with a
+# read-only GitHub token, kept in $TOKEN_FILE. The token is never printed,
+# logged or put on a command line, and goes to api.github.com only.
+#
 # otto runs this through one sudoers rule (deploy/otto.sudoers). It is the
 # only thing otto can do as root, so it trusts nothing otto sends: it takes
 # an app name from the list below and a release tag shaped like
@@ -49,6 +53,8 @@ export LC_ALL=C
 
 # Where otto-install keeps what each app runs, its backups and its logs.
 STATE=/var/lib/otto-install
+# The GitHub token for private repositories: root's, chmod 600.
+TOKEN_FILE=/etc/otto/github-token
 # Backups kept per app (each is a binary and a copy of the database, or for
 # a site, its folder of files).
 KEEP=5
@@ -81,6 +87,7 @@ run=${3:-}
 # installed. Add an app here (and to OTTO_APPS) once it has done its first
 # install by hand.
 kind=app
+private=0
 case $app in
 slate)
 	repo=Nikhil-Paleti/slate
@@ -105,6 +112,7 @@ otto)
 	;;
 website)
 	kind=site
+	private=1
 	repo=Nikhil-Paleti/nikhil-paleti.github.io
 	# What Caddy serves: a symlink to the live folder in $sites.
 	live=/var/www/nikhilpaleti.com
@@ -199,12 +207,39 @@ work=$(mktemp -d "$STATE/$app/download.XXXXXX")
 
 # 1. Download and check, before anything changes.
 step "Downloading $asset from $repo $release"
+get=(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 --max-time 300)
 base="https://github.com/$repo/releases/download/$release"
+api="https://api.github.com/repos/$repo/releases"
+if ((private)); then
+	# A private release's files are only in GitHub's API, by number. The
+	# token goes to curl in a header file that only root can read. The API
+	# redirects a download to another host, and curl doesn't send the header
+	# there.
+	command -v jq >/dev/null || refuse "$app needs jq: sudo apt install jq"
+	[[ $(stat -c '%u %a' "$TOKEN_FILE" 2>/dev/null) =~ ^0\ [46]00$ ]] ||
+		refuse "$app needs a GitHub token in $TOKEN_FILE, root's and chmod 600 (docs/setup.md in otto)"
+	token=$(tr -d '[:space:]' <"$TOKEN_FILE")
+	[[ $token =~ ^[A-Za-z0-9_]{20,255}$ ]] || refuse "$TOKEN_FILE doesn't hold a GitHub token"
+	(umask 077 && printf 'Authorization: Bearer %s\n' "$token" >"$work/auth")
+	unset token
+	"${get[@]}" -H "@$work/auth" -H 'Accept: application/vnd.github+json' \
+		-o "$work/release.json" "$api/tags/$release" ||
+		refuse "couldn't read the $release release of $repo; the token may have expired or not cover it"
+fi
+download() {
+	local id
+	if ((private)); then
+		id=$(jq -r --arg name "$1" '[.assets[] | select(.name == $name) | .id][0]' "$work/release.json")
+		[[ $id =~ ^[0-9]+$ ]] || return 1
+		"${get[@]}" -H "@$work/auth" -H 'Accept: application/octet-stream' -o "$work/$1" "$api/assets/$id"
+	else
+		"${get[@]}" -o "$work/$1" "$base/$1"
+	fi
+}
 for f in "$asset" "$asset.sha256"; do
-	curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
-		--retry 2 --max-time 300 -o "$work/$f" "$base/$f" ||
-		refuse "couldn't download $f from the $release release"
+	download "$f" || refuse "couldn't download $f from the $release release"
 done
+rm -f -- "$work/auth"
 expected=$(awk 'NR == 1 { print $1 }' "$work/$asset.sha256")
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || refuse "the release's checksum file isn't a sha256"
 actual=$(sha256sum "$work/$asset" | awk '{ print $1 }')
