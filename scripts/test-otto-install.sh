@@ -76,6 +76,10 @@ https://nikhilpaleti.com/)
 		jq -n --arg name "${f##*/}" --argjson id "$(wc -l <"$ROOT/files")" '{$name, $id}'
 	done | jq -s '{assets: .}' >"$out"
 	;;
+"${private%/releases}"/commits/main)
+	jq -n --arg sha "$(cat "$ROOT/head")" '{$sha, commit: {message: "Bigger headline\n\nmore"}}' >"$out"
+	;;
+"${private%/releases}"/tarball/*) echo source >"$out" ;;
 "$private"/assets/*) cp "$(sed -n "${url##*/}p" "$ROOT/files")" "$out" ;;
 https://github.com/Nikhil-Paleti/nikhil-paleti.github.io/*) exit 22 ;;
 https://github.com/*/releases/download/*)
@@ -94,6 +98,29 @@ while [[ $1 != -- ]]; do shift; done
 shift
 exec "$@"
 F
+# docker: "builds" the site by running $ROOT/pack in the scratch folder.
+fake docker <<'F'
+#!/bin/bash
+args=$*
+echo "docker ${args//$'\n'/ }" >>"$ROOT/docker-calls"
+[[ ! -e $ROOT/no-docker ]] || exit 1
+[[ $1 == run ]] || exit 0
+command=${*: -1}
+while [[ $1 != --mount ]]; do shift; done
+cd "$(sed 's/.*src=\(.*\),dst=.*/\1/' <<<"$2")" || exit 1
+case $command in
+*"npm ci"*) mkdir site && [[ -e source.tar.gz ]] && echo "added packages" ;;
+*"release.sh pack"*) cd site && mkdir release && . "$ROOT/pack" ;;
+esac
+F
+for f in iptables mkfs.ext4 mount umount chown; do
+	fake "$f" <<'F'
+#!/bin/bash
+echo "${0##*/} $*" >>"$ROOT/setup-calls"
+[[ "$*" != *" -D "* ]] # nothing left to take away
+F
+done
+fake mountpoint <<<'#!/bin/false'
 fake journalctl <<'F'
 #!/bin/bash
 echo "slate: pretend log line"
@@ -247,7 +274,8 @@ check_site() {
 	local name=$1 want=$2
 	reset_site
 	[[ -z ${before_site:-} ]] || eval "$before_site"
-	"$root/otto-install" website "$3" >"$root/out" 2>&1
+	rm -f "$root/docker-calls" "$root/setup-calls"
+	"$root/otto-install" "${@:4}" website "$3" >"$root/out" 2>&1
 	local got=$?
 	if [[ $got == "$want" ]]; then echo "ok   $name"; else
 		echo "FAIL $name: exit $got, wanted $want"
@@ -353,6 +381,48 @@ check_site "installs over older folders" 0 main-5555555
 expect "keeps the newest 5, the live one and the one made by hand" \
 	'[[ $(ls "$www.releases" | wc -l) == 7 && ! -e $www.releases/20260102T000000Z-main-0000002 && -d $www.releases/20260103T000000Z-main-0000003 ]]'
 before_site=
+
+# The server builds the site itself.
+printf 'abcdef1%.0s' 1 2 3 4 5 >"$root/head"
+echo -n abcde >>"$root/head"
+new_dist "built page"
+echo 'tar -czf release/website.tar.gz -C "$ROOT/dist" .; echo packed' >"$root/pack"
+check_site "builds main's newest commit and installs it" 0 main-abcdef1 --build
+expect "the live path shows what was built" '[[ $(cat "$www/index.html") == "built page" ]]'
+expect "it records what runs" '[[ $(cat "$root/state/website/current") == main-abcdef1 ]]'
+expect "it says which commit" 'grep -q "abcdef1abcde: Bigger headline$" "$root/out" && grep -q "^Built abcdef1.* here" "$root/out"'
+expect "the build itself has no network" 'grep "release.sh pack" "$root/docker-calls" | grep -q -- "--network none"'
+expect "packages install without running their code" \
+	'grep "npm ci" "$root/docker-calls" | grep -q "npm_config_ignore_scripts=true"'
+expect "both steps are held down" \
+	'[[ $(grep "docker run" "$root/docker-calls" | grep -- "--read-only --cap-drop ALL --security-opt no-new-privileges" | grep -- "--memory 1024m" | grep -c -- "--user 1990017:1990017") == 2 ]]'
+expect "the token never goes near docker" '! grep -qF "$TOKEN" "$root/docker-calls" "$root/setup-calls" "$root/out"'
+expect "the network is fenced before npm runs, and taken away" \
+	'grep -q "iptables -w -I INPUT -i otto-build0 -j REJECT" "$root/setup-calls" && tail -n 1 "$root/docker-calls" | grep -q "network rm otto-build"'
+expect "the scratch disk is gone" '! ls -d "$root"/state/website/download.* 2>/dev/null'
+
+echo 'echo "type error"; exit 2' >"$root/pack"
+check_site "a build that fails changes nothing" 13 main-abcdef1 --build
+expect "the live site is as it was" "$untouched"
+expect "it shows the build's output" 'grep -q "^  type error" "$root/out"'
+echo 'ln -s "$ROOT/releases/main-5555555/website.tar.gz" release/website.tar.gz' >"$root/pack"
+check_site "refuses a build that hands over a link" 13 main-abcdef1 --build
+echo 'rmdir release; ln -s "$ROOT/releases/main-5555555" release' >"$root/pack"
+check_site "refuses a build whose folder is a link" 13 main-abcdef1 --build
+echo 'cp "$ROOT/releases/main-9999999/website.tar.gz" release/' >"$root/pack"
+check_site "checks what a build made like a download" 12 main-abcdef1 --build
+expect "the live site is as it was" "$untouched"
+check_site "refuses when main has moved on" 12 main-1234567 --build
+before_site='touch "$root/no-docker"'
+check_site "refuses without Docker" 12 main-abcdef1 --build
+rm "$root/no-docker"
+before_site=
+check "builds nothing but the site" 12 --build slate main-1111111
+
+echo 'exit 2' >"$root/pack"
+reset_site
+"$root/otto-install" --build website main-abcdef1 8-1700000000 >"$root/out" 2>&1
+expect "a run says its build failed" 'grep -q "\"code\":13," "$root/state/runs/8-1700000000/result.json"'
 
 echo
 if ((failures)); then
