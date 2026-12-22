@@ -21,7 +21,7 @@ use std::sync::Arc;
 use anyhow::{Context, ensure};
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderName};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -186,30 +186,7 @@ impl ProxySecrets {
     }
 
     fn from_file_in(path: &Path, credentials: Option<&Path>) -> anyhow::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)
-                .with_context(|| format!("reading {}", path.display()))?
-                .permissions()
-                .mode();
-            let in_credentials = credentials.is_some_and(|dir| {
-                match (std::fs::canonicalize(dir), std::fs::canonicalize(path)) {
-                    (Ok(dir), Ok(file)) => file.parent() == Some(dir.as_path()),
-                    _ => false,
-                }
-            });
-            let private = if in_credentials { 0o007 } else { 0o077 };
-            if mode & private != 0 {
-                anyhow::bail!(
-                    "{} is readable by others (mode {:o}); run `chmod 600` on it",
-                    path.display(),
-                    mode & 0o777
-                );
-            }
-        }
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text = read_private(path, credentials)?;
         let secrets = text
             .lines()
             .map(str::trim)
@@ -225,6 +202,66 @@ impl ProxySecrets {
         self.0
             .iter()
             .fold(false, |found, s| found | constant_time_eq(s, given))
+    }
+}
+
+/// Reads a file that holds a secret. It must not be readable by group or
+/// others, except in systemd's credentials directory, `credentials`.
+fn read_private(path: &Path, credentials: Option<&Path>) -> anyhow::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .permissions()
+            .mode();
+        let in_credentials = credentials.is_some_and(|dir| {
+            match (std::fs::canonicalize(dir), std::fs::canonicalize(path)) {
+                (Ok(dir), Ok(file)) => file.parent() == Some(dir.as_path()),
+                _ => false,
+            }
+        });
+        let private = if in_credentials { 0o007 } else { 0o077 };
+        if mode & private != 0 {
+            anyhow::bail!(
+                "{} is readable by others (mode {:o}); run `chmod 600` on it",
+                path.display(),
+                mode & 0o777
+            );
+        }
+    }
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+/// A read-only GitHub token, for the apps whose repositories are private.
+/// It has no `Debug`, and the header it makes is marked so nothing prints it.
+#[derive(Clone)]
+pub struct GithubToken(HeaderValue);
+
+impl GithubToken {
+    pub fn new(token: &str) -> anyhow::Result<Self> {
+        ensure!(
+            token.len() >= 20
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "that isn't a GitHub token"
+        );
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
+        value.set_sensitive(true);
+        Ok(Self(value))
+    }
+
+    /// Reads the token file, with the same rules as the proxy secret's.
+    pub fn from_file(path: &Path) -> anyhow::Result<Self> {
+        let creds = std::env::var_os("CREDENTIALS_DIRECTORY").map(std::path::PathBuf::from);
+        Self::new(read_private(path, creds.as_deref())?.trim())
+            .with_context(|| format!("in {}", path.display()))
+    }
+
+    /// The `Authorization` header to send GitHub.
+    pub fn header(&self) -> HeaderValue {
+        self.0.clone()
     }
 }
 

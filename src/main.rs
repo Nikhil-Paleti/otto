@@ -51,6 +51,16 @@ struct Args {
     #[arg(long, env = "OTTO_GITHUB_API", default_value = otto::releases::GITHUB_API)]
     github_api: String,
 
+    /// The apps whose repositories are private, by name, comma-separated.
+    /// otto reads their releases with the token below, and no other app's.
+    #[arg(long, env = "OTTO_PRIVATE_APPS", value_delimiter = ',')]
+    private_apps: Vec<String>,
+
+    /// File holding a read-only GitHub token for the private apps. Must be
+    /// `chmod 600`, like the proxy's secret.
+    #[arg(long, env = "OTTO_GITHUB_TOKEN_FILE", value_name = "PATH")]
+    github_token_file: Option<PathBuf>,
+
     /// Minutes otto waits for one deploy's result. A little longer than
     /// the install's own limit (15 minutes), so its result arrives first.
     #[arg(long, env = "OTTO_DEPLOY_TIMEOUT_MINUTES", default_value_t = 17)]
@@ -143,7 +153,29 @@ async fn main() -> anyhow::Result<()> {
     if interrupted > 0 {
         tracing::warn!(interrupted, "deploys were running when otto last stopped");
     }
-    let releases = otto::releases::Releases::new(otto::http_client()?, &args.github_api);
+    let mut releases = otto::releases::Releases::new(otto::http_client()?, &args.github_api);
+    let private: Vec<&str> = args
+        .private_apps
+        .iter()
+        .map(|a| a.trim())
+        .filter(|a| !a.is_empty())
+        .collect();
+    if !private.is_empty() {
+        for name in &private {
+            anyhow::ensure!(
+                args.apps.get(name).is_some(),
+                "OTTO_PRIVATE_APPS lists {name:?}, which isn't in OTTO_APPS"
+            );
+        }
+        let path = args
+            .github_token_file
+            .as_deref()
+            .context("set OTTO_GITHUB_TOKEN_FILE: the apps in OTTO_PRIVATE_APPS need a token")?;
+        releases = releases.with_private(
+            private.iter().map(|a| a.to_string()).collect(),
+            otto::auth::GithubToken::from_file(path)?,
+        );
+    }
     releases.spawn_poller(
         args.apps.clone(),
         Duration::from_secs(args.check_minutes.max(1) * 60),
