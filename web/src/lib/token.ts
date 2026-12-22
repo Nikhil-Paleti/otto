@@ -1,0 +1,17 @@
+import type { TokenStatus } from './types';
+
+/**
+ * GitHub's page for a new fine-grained token, filled in as far as GitHub
+ * lets a link: a name, the owner, a year, and Contents read-only. Which
+ * repositories it reads has to be picked there.
+ */
+export function newTokenUrl(apps: TokenStatus['apps']): string {
+  const q = new URLSearchParams({
+    name: 'otto',
+    description: 'otto reads releases with this',
+    target_name: apps[0]?.repo.split('/')[0] ?? '',
+    expires_in: '365',
+    contents: 'read',
+  });
+  return `https://github.com/settings/personal-access-tokens/new?${q}`;
+}

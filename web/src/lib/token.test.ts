@@ -1,0 +1,9 @@
+import { expect, it } from 'vitest';
+import { newTokenUrl } from './token';
+
+it('asks GitHub for a read-only token of the right owner', () => {
+  const url = new URL(newTokenUrl([{ name: 'website', repo: 'Nikhil-Paleti/site' }]));
+  expect(url.origin + url.pathname).toBe('https://github.com/settings/personal-access-tokens/new');
+  expect(url.searchParams.get('contents')).toBe('read');
+  expect(url.searchParams.get('target_name')).toBe('Nikhil-Paleti');
+});
