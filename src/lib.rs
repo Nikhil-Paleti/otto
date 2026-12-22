@@ -34,6 +34,8 @@ pub struct AppState {
     pub apps: apps::Apps,
     pub releases: releases::Releases,
     pub deployer: deploy::Deployer,
+    /// The apps the server may build itself, by name.
+    pub builds: std::sync::Arc<std::collections::HashSet<String>>,
 }
 
 /// Milliseconds since the Unix epoch.

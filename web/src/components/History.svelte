@@ -19,7 +19,7 @@
       <ListRow selected={d.id === selected} onclick={() => onopen(d.id)}>
         <span class="what">
           <strong>{d.app}</strong>
-          {d.kind === 'rollback' ? 'rolled back to' : 'to'}
+          {d.kind === 'rollback' ? 'rolled back to' : d.kind === 'build' ? 'built here, to' : 'to'}
           <span class="mono">{shortTag(d.release)}</span>
         </span>
         {#snippet description()}

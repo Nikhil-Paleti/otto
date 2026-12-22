@@ -38,13 +38,14 @@ const INVALID_PARAMS: i64 = -32602;
 /// What the server tells a model when it connects.
 const INSTRUCTIONS: &str = "otto deploys the owner's apps to their server from each app's \
 GitHub releases (tags like main-90aac0b, one per commit on main); a release marked site is a \
-static site's files, not a program. Through MCP otto only \
+static site's files, not a program. A deploy of kind build is one where the server built main's \
+newest commit itself. Through MCP otto only \
 reads: list_apps shows what each app runs and the newest release GitHub has, get_app lists \
 an app's releases, deploy_history and get_deploy show past and running deploys with their \
 logs, and check_github asks GitHub again. You can't deploy or roll back from here; the owner \
 does that on otto's page. A deploy's status is running, ok, rolled_back (the new version \
 didn't come up and the old one is back), broken (putting the old one back failed too: tell \
-the owner), refused (nothing changed), failed or interrupted.";
+the owner), refused (nothing changed), build_failed (nothing changed), failed or interrupted.";
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/mcp", post(handle).get(no_stream).delete(no_stream))

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -56,6 +57,11 @@ struct Args {
     /// otto's page, and no other app's.
     #[arg(long, env = "OTTO_PRIVATE_APPS", value_delimiter = ',')]
     private_apps: Vec<String>,
+
+    /// The apps the server may build itself when there's no release yet, by
+    /// name, comma-separated. The install script has its own list.
+    #[arg(long, env = "OTTO_BUILD_APPS", value_delimiter = ',')]
+    build_apps: Vec<String>,
 
     /// Where otto keeps that token. Default: `github-token` next to the
     /// database, where the install script looks for it.
@@ -155,27 +161,14 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(interrupted, "deploys were running when otto last stopped");
     }
     let mut releases = otto::releases::Releases::new(otto::http_client()?, &args.github_api);
-    let private: Vec<&str> = args
-        .private_apps
-        .iter()
-        .map(|a| a.trim())
-        .filter(|a| !a.is_empty())
-        .collect();
+    let private = known(&args, &args.private_apps, "OTTO_PRIVATE_APPS")?;
+    let builds = known(&args, &args.build_apps, "OTTO_BUILD_APPS")?;
     if !private.is_empty() {
-        for name in &private {
-            anyhow::ensure!(
-                args.apps.get(name).is_some(),
-                "OTTO_PRIVATE_APPS lists {name:?}, which isn't in OTTO_APPS"
-            );
-        }
         let path = args
             .github_token_file
             .clone()
             .unwrap_or_else(|| args.db.with_file_name("github-token"));
-        releases = releases.with_private(
-            private.iter().map(|a| a.to_string()).collect(),
-            otto::token::TokenStore::open(&path),
-        );
+        releases = releases.with_private(private, otto::token::TokenStore::open(&path));
     }
     releases.spawn_poller(
         args.apps.clone(),
@@ -185,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
         apps: args.apps.clone(),
         releases,
         deployer,
+        builds: std::sync::Arc::new(builds),
     };
     let app = otto::app(state, auth, args.sign_out_url);
 
@@ -196,6 +190,22 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+/// The names in a list of apps, each of which must be in OTTO_APPS.
+fn known(args: &Args, names: &[String], option: &str) -> anyhow::Result<HashSet<String>> {
+    let names: HashSet<String> = names
+        .iter()
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .collect();
+    for name in &names {
+        anyhow::ensure!(
+            args.apps.get(name).is_some(),
+            "{option} lists {name:?}, which isn't in OTTO_APPS"
+        );
+    }
+    Ok(names)
 }
 
 #[cfg(debug_assertions)]

@@ -15,15 +15,19 @@ export type DeployStatus =
   | 'rolled_back'
   | 'broken'
   | 'refused'
+  | 'build_failed'
   | 'failed'
   | 'interrupted';
+
+/** `build`: the server built main's newest commit itself, then deployed it. */
+export type DeployKind = 'deploy' | 'rollback' | 'build';
 
 export interface Deploy {
   id: number;
   app: string;
   release: string;
   previous: string | null;
-  kind: 'deploy' | 'rollback';
+  kind: DeployKind;
   by_user: string;
   started_at: number;
   finished_at: number | null;
@@ -46,6 +50,10 @@ export interface AppView {
   checked_at: number | null;
   check_error: string | null;
   last_deploy: Deploy | null;
+  /** The server can build this app itself. */
+  can_build: boolean;
+  /** When the server built what runs now; null when that's a release. */
+  built_at: string | null;
 }
 
 /** Whether otto has a GitHub token, and the private apps it's for. */

@@ -8,6 +8,7 @@ export const STATUS: Record<DeployStatus, { label: string; dot: DotState; badge:
   rolled_back: { label: 'Rolled back by itself', dot: 'warn', badge: 'warn' },
   broken: { label: "Failed, couldn't roll back", dot: 'error', badge: 'danger' },
   refused: { label: 'Refused, nothing changed', dot: 'off', badge: 'gray' },
+  build_failed: { label: 'Build failed, nothing changed', dot: 'error', badge: 'danger' },
   failed: { label: 'Failed', dot: 'error', badge: 'danger' },
   interrupted: { label: 'otto restarted mid-deploy', dot: 'warn', badge: 'warn' },
 };
@@ -17,11 +18,33 @@ export function shortTag(tag: string): string {
   return tag.startsWith('main-') ? `main-${tag.slice(5, 12)}` : tag;
 }
 
+/** A release published before a moment, both as GitHub writes times. */
+function isOlder(release: Release, than: string): boolean {
+  return !!release.published_at && release.published_at < than;
+}
+
+/**
+ * The server built what runs now, and no release came after. A build takes
+ * main's newest commit, so releases from before it are older.
+ */
+function builtNewer(app: AppView): boolean {
+  return (
+    !!app.built_at &&
+    !!app.latest &&
+    app.current !== app.latest.tag &&
+    isOlder(app.latest, app.built_at)
+  );
+}
+
 /** Where an app stands, for its badge. */
 export function standing(app: AppView): { label: string; color: string } {
   if (app.last_deploy?.status === 'running') return { label: 'Deploying', color: 'info' };
-  if (!app.latest) return { label: 'No releases yet', color: 'gray' };
+  if (!app.latest)
+    return app.built_at
+      ? { label: 'Built on the server', color: 'ok' }
+      : { label: 'No releases yet', color: 'gray' };
   if (!app.current) return { label: 'Running version not known yet', color: 'gray' };
+  if (builtNewer(app)) return { label: 'Built on the server', color: 'ok' };
   if (app.current === app.latest.tag) return { label: 'Up to date', color: 'ok' };
   return { label: 'Update ready', color: 'info' };
 }
@@ -33,7 +56,7 @@ export function standing(app: AppView): { label: string; color: string } {
 export function rollbackTarget(app: AppView): Release | null {
   if (!app.current) return null;
   const at = app.releases.findIndex((r) => r.tag === app.current);
-  if (at < 0) return null;
+  if (at < 0) return (app.built_at && app.releases.find((r) => isOlder(r, app.built_at!))) || null;
   return app.releases[at + 1] ?? null;
 }
 
@@ -44,7 +67,12 @@ export function whatHappens(app: AppView, release: Release): string {
     : `${app.name} stops for a few seconds while its binary is swapped. otto backs up the binary and database first and puts them back by itself if the new one doesn't come up healthy.`;
 }
 
+/** What building on the server does. */
+export function whatBuildingDoes(app: AppView): string {
+  return `The server builds the newest commit on ${app.name}'s main branch, which takes a minute or so, then puts it live like a release. If the build fails, nothing changes.`;
+}
+
 /** Whether Deploy latest has anything to do. */
 export function canDeployLatest(app: AppView): boolean {
-  return !!app.latest && app.current !== app.latest.tag;
+  return !!app.latest && app.current !== app.latest.tag && !builtNewer(app);
 }
