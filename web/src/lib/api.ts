@@ -1,5 +1,5 @@
 // Calls to otto's API. Errors come back as {"error": {"code", "message"}}.
-import type { AppView, Config, Deploy, Line } from './types';
+import type { AppView, Config, Deploy, Line, TokenStatus } from './types';
 
 export class ApiError extends Error {
   constructor(
@@ -43,6 +43,9 @@ export const api = {
       `/api/apps/${encodeURIComponent(app)}/deploy`,
       { release },
     ),
+  token: () => call<TokenStatus>('GET', '/api/github-token'),
+  save_token: (token: string) => call<TokenStatus>('PUT', '/api/github-token', { token }),
+  remove_token: () => call<TokenStatus>('DELETE', '/api/github-token'),
   history: (limit = 30) => call<Deploy[]>('GET', `/api/deploys?limit=${limit}`),
   deploy_log: (id: number, after: number) =>
     call<{ deploy: Deploy; lines: Line[] }>('GET', `/api/deploys/${id}?after=${after}`),

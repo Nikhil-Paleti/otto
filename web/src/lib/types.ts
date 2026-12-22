@@ -48,6 +48,12 @@ export interface AppView {
   last_deploy: Deploy | null;
 }
 
+/** Whether otto has a GitHub token, and the private apps it's for. */
+export interface TokenStatus {
+  set: boolean;
+  apps: { name: string; repo: string }[];
+}
+
 export interface Config {
   sign_out_url: string | null;
 }
