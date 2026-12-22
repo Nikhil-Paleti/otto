@@ -94,6 +94,7 @@
   }
   .mono {
     font-family: var(--mica-font-mono);
+    letter-spacing: 0;
   }
   .dim {
     color: var(--mica-on-surface-variant);
