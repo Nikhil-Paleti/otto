@@ -21,7 +21,8 @@ app built on [mica](https://github.com/Nikhil-Paleti/mica).
    runners when a change lands on `main`, and publishes it as a release
    tagged `main-<commit>` with a sha256 checksum beside it.
 2. otto asks GitHub for each app's releases every 10 minutes (and when you
-   press Check GitHub). It needs no token: the repositories are public.
+   press Check GitHub). Public repositories need no token; a private one
+   is read with a read-only token.
 3. Deploy runs `sudo -n /usr/local/sbin/otto-install <app> <release> <run>`.
    That root-owned script ([deploy/otto-install](deploy/otto-install)) is
    the only thing otto can do as root. It takes only an app it knows and a
@@ -39,6 +40,10 @@ app built on [mica](https://github.com/Nikhil-Paleti/mica).
    starts it, checks its `/healthz` and puts the old otto back if the new
    one doesn't come up. The page loses otto for a few seconds and then
    carries on with the log.
+
+A static site works the same way with files instead of a binary: its release
+is a `tar.gz`, the script unpacks it into a new folder, switches a symlink
+to it, checks the homepage and switches back if it doesn't load.
 
 Config, secrets, Caddy and anything a release needs changed by hand are
 never part of a deploy.
