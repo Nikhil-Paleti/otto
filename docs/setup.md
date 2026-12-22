@@ -162,6 +162,90 @@ curl -s http://127.0.0.1:8003/healthz    # {"ok":true}
 The sudoers rule doesn't change. From then on, otto updates itself from
 its page.
 
+## 10. A static site
+
+`website` in the install script's table is nikhilpaleti.com: plain files
+that Caddy serves from `/var/www/nikhilpaleti.com`. Its repository is
+private, so otto needs a token to read its releases. Do these in order.
+
+1. **Update otto.** Deploy the newest otto from its own page. Then install
+   the script by hand from a checkout at that release, since otto can't
+   change it, and `jq`, which it uses to read private releases:
+
+   ```sh
+   sudo install -o root -g root -m 755 deploy/otto-install /usr/local/sbin/otto-install
+   sudo apt install jq
+   ```
+
+2. **Make the token.** On GitHub: Settings, Developer settings, Personal
+   access tokens, Fine-grained tokens, Generate new token.
+
+   - Repository access: Only select repositories, `nikhil-paleti.github.io`
+   - Permissions, Repository permissions: Contents, Read-only. GitHub adds
+     Metadata by itself. Nothing else.
+
+   Put it in a file only root can read. Paste it, press Enter, then Ctrl-D:
+
+   ```sh
+   sudo sh -c 'umask 077; cat > /etc/otto/github-token'
+   sudo stat -c '%U %a' /etc/otto/github-token    # root 600
+   ```
+
+   It can read everything in that one repository, its history too, and
+   change nothing. When it expires, otto's page says so: make a new one, put
+   it in the same file and restart otto.
+
+3. **Check the homepage from the server.** After each deploy the script asks
+   Caddy, on the server itself, for the homepage. See that it can:
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' \
+     --resolve nikhilpaleti.com:443:127.0.0.1 https://nikhilpaleti.com/    # 200
+   ```
+
+4. **Turn the live folder into a symlink.** Today's files move into the
+   releases folder and stay there as `by-hand`. Run the last two together:
+   the site is missing for the moment between them.
+
+   ```sh
+   sudo install -d -o root -g root -m 755 /var/www/nikhilpaleti.com.releases
+   sudo mv /var/www/nikhilpaleti.com /var/www/nikhilpaleti.com.releases/by-hand &&
+     sudo ln -s /var/www/nikhilpaleti.com.releases/by-hand /var/www/nikhilpaleti.com
+   ```
+
+   Run step 3's check again. Caddy's config doesn't change. To undo it:
+
+   ```sh
+   sudo rm /var/www/nikhilpaleti.com &&
+     sudo mv /var/www/nikhilpaleti.com.releases/by-hand /var/www/nikhilpaleti.com
+   ```
+
+5. **List it on otto's page.** In `sudo systemctl edit otto`, add `website`
+   to the end of `OTTO_APPS` and these three lines:
+
+   ```ini
+   [Service]
+   Environment=OTTO_APPS=slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite,otto=Nikhil-Paleti/otto,website=Nikhil-Paleti/nikhil-paleti.github.io
+   Environment=OTTO_PRIVATE_APPS=website
+   LoadCredential=github-token:/etc/otto/github-token
+   Environment=OTTO_GITHUB_TOKEN_FILE=%d/github-token
+   ```
+
+   ```sh
+   sudo systemctl restart otto
+   curl -s http://127.0.0.1:8003/healthz    # {"ok":true}
+   ```
+
+6. **Deploy it** from otto's page. The site stays up while it switches.
+
+7. **Close the old way in.** Stop copying files into
+   `/var/www/nikhilpaleti.com`: with the symlink, a copy would land inside a
+   release. Remove the site's `rrsync` line from the `deploy` user's
+   `~/.ssh/authorized_keys`.
+
+The newest 5 old folders are kept in `/var/www/nikhilpaleti.com.releases`.
+otto never deletes `by-hand`; do that yourself once a few deploys went well.
+
 ## Agents (MCP)
 
 otto is also a read-only MCP server at `https://otto.example.com/mcp`, so
@@ -213,5 +297,6 @@ token send only GETs. otto still offers it nothing that writes.
 2. Give its repository the release workflow (copy slate's).
 3. Add it to the `case $app in` block in `otto-install` and reinstall the
    script (step 4). otto can't change this script; it stays a step by hand.
+   For another static site, copy `website`'s block and follow section 10.
 4. Add `name=owner/repo` to `OTTO_APPS` (`sudo systemctl edit otto`) and
    restart otto.
