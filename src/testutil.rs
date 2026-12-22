@@ -18,6 +18,7 @@ use crate::auth::{Auth, IdentityHeaders, ProxySecrets};
 use crate::db::Db;
 use crate::deploy::{Deploy, Deployer, Line};
 use crate::releases::Releases;
+use crate::token::TokenStore;
 use crate::{AppState, app};
 
 pub const OWNER: &str = "Nikhil";
@@ -202,20 +203,28 @@ pub struct TestApp {
 impl TestApp {
     /// No login: every request is the owner.
     pub async fn new() -> Self {
-        Self::build(Auth::Dev(OWNER.into())).await
+        Self::build(Auth::Dev(OWNER.into()), false).await
+    }
+
+    /// No login, and kite's repository is private.
+    pub async fn with_private_kite() -> Self {
+        Self::build(Auth::Dev(OWNER.into()), true).await
     }
 
     /// Behind the proxy, with `x-auth-user` and `x-auth-via` headers.
     pub async fn with_proxy() -> Self {
-        Self::build(Auth::Proxy {
-            secrets: ProxySecrets::new(vec![PROXY_SECRET.into()]).unwrap(),
-            owner: OWNER.into(),
-            headers: IdentityHeaders::new("x-auth-user", Some("x-auth-via")).unwrap(),
-        })
+        Self::build(
+            Auth::Proxy {
+                secrets: ProxySecrets::new(vec![PROXY_SECRET.into()]).unwrap(),
+                owner: OWNER.into(),
+                headers: IdentityHeaders::new("x-auth-user", Some("x-auth-via")).unwrap(),
+            },
+            false,
+        )
         .await
     }
 
-    async fn build(auth: Auth) -> Self {
+    async fn build(auth: Auth, private_kite: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("state");
         let script = fake_install(
@@ -227,11 +236,18 @@ impl TestApp {
             ),
         );
         let github = FakeGithub::start().await;
+        let mut releases = Releases::new(reqwest::Client::new(), &github.url);
+        if private_kite {
+            releases = releases.with_private(
+                ["kite".to_owned()].into(),
+                TokenStore::open(&dir.path().join("github-token")),
+            );
+        }
         let state = AppState {
             apps: "slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite"
                 .parse()
                 .unwrap(),
-            releases: Releases::new(reqwest::Client::new(), &github.url),
+            releases,
             deployer: Deployer::new(
                 Db::open_in_memory().unwrap(),
                 vec![script.display().to_string()],

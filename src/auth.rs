@@ -21,7 +21,7 @@ use std::sync::Arc;
 use anyhow::{Context, ensure};
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderName};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -231,38 +231,6 @@ fn read_private(path: &Path, credentials: Option<&Path>) -> anyhow::Result<Strin
         }
     }
     std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
-}
-
-/// A read-only GitHub token, for the apps whose repositories are private.
-/// It has no `Debug`, and the header it makes is marked so nothing prints it.
-#[derive(Clone)]
-pub struct GithubToken(HeaderValue);
-
-impl GithubToken {
-    pub fn new(token: &str) -> anyhow::Result<Self> {
-        ensure!(
-            token.len() >= 20
-                && token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-            "that isn't a GitHub token"
-        );
-        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
-        value.set_sensitive(true);
-        Ok(Self(value))
-    }
-
-    /// Reads the token file, with the same rules as the proxy secret's.
-    pub fn from_file(path: &Path) -> anyhow::Result<Self> {
-        let creds = std::env::var_os("CREDENTIALS_DIRECTORY").map(std::path::PathBuf::from);
-        Self::new(read_private(path, creds.as_deref())?.trim())
-            .with_context(|| format!("in {}", path.display()))
-    }
-
-    /// The `Authorization` header to send GitHub.
-    pub fn header(&self) -> HeaderValue {
-        self.0.clone()
-    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
