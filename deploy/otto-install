@@ -4,6 +4,7 @@
 #
 #   sudo otto-install <app> <release>      e.g.  sudo otto-install slate main-90aac0b
 #   sudo otto-install <app> <release> <run>
+#   sudo otto-install --build website main-<commit> [<run>]
 #
 # With no <run>, it installs and prints as it goes, for a run by hand. otto
 # passes a <run> id: then it starts the install as its own systemd unit and
@@ -11,6 +12,15 @@
 # and, when it ends, $STATE/runs/<run>/result.json with its exit code. otto
 # reads that folder, so the install outlives otto, even when the app being
 # installed is otto itself.
+#
+# --build is for a site whose table entry says so (builds=1), when there's no
+# release to download: the server builds the newest commit on main itself,
+# then unpacks and switches as above. The build runs in Docker, as a user
+# with no rights on the server, with one scratch disk and limits on memory,
+# processor, processes, disk and time. It runs in two steps: npm downloads
+# the packages with the network but runs none of their code, then the site is
+# built with no network at all. The token never goes in. What comes out is
+# checked like any download.
 #
 # An app with a private repository (private=1 below) is downloaded with the
 # read-only GitHub token the owner saved on otto's page. otto can write that
@@ -40,6 +50,7 @@
 #   10  failed; the old version is back and healthy
 #   11  failed, and putting the old version back failed too: look now
 #   12  refused or failed before anything changed
+#   13  the build failed; nothing changed
 #
 # Install as root, owned by root, not writable by anyone else:
 #   sudo install -o root -g root -m 755 otto-install /usr/local/sbin/otto-install
@@ -62,6 +73,18 @@ KEEP=5
 # The most a site may unpack to, in bytes and in files.
 SITE_BYTES=$((500 * 1024 * 1024))
 SITE_FILES=20000
+# What a build runs in: Node, pinned to one exact image. To move to a newer
+# one, change the digest (docker buildx imagetools inspect node:20-bookworm-slim).
+BUILD_IMAGE=node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0
+# A user id nothing on the server has.
+BUILD_UID=1990017
+BUILD_MEMORY_MB=1024
+BUILD_DISK=2G
+# Seconds for each of the two steps.
+BUILD_WAIT=240
+# The build's container, network and bridge; only one of each ever exists.
+BOX=otto-build
+BRIDGE=otto-build0
 # Seconds to wait for /healthz after a start, or for a site's homepage.
 HEALTH_WAIT=30
 # The user otto runs as, and the group that may read a run's folder: its own.
@@ -78,7 +101,12 @@ refuse() {
 }
 
 [[ $EUID -eq 0 ]] || refuse "run me as root (otto runs me through sudo)"
-[[ $# -eq 2 || $# -eq 3 ]] || refuse "usage: otto-install <app> <release> [<run>]"
+mode=()
+if [[ ${1:-} == --build ]]; then
+	mode=(--build)
+	shift
+fi
+[[ $# -eq 2 || $# -eq 3 ]] || refuse "usage: otto-install [--build] <app> <release> [<run>]"
 app=$1
 release=$2
 run=${3:-}
@@ -90,6 +118,7 @@ run=${3:-}
 # install by hand.
 kind=app
 private=0
+builds=0
 case $app in
 slate)
 	repo=Nikhil-Paleti/slate
@@ -115,6 +144,7 @@ otto)
 website)
 	kind=site
 	private=1
+	builds=1
 	repo=Nikhil-Paleti/nikhil-paleti.github.io
 	# What Caddy serves: a symlink to the live folder in $sites.
 	live=/var/www/nikhilpaleti.com
@@ -125,6 +155,7 @@ website)
 esac
 asset="$app-x86_64-linux-musl"
 [[ $kind == app ]] || asset="$app.tar.gz"
+[[ ${#mode[@]} -eq 0 || $builds == 1 ]] || refuse "the server doesn't build $app; deploy a release"
 
 # otto runs in a sandbox and may restart (it restarts on purpose when it
 # installs itself); the install must outlive both. So the first run starts
@@ -138,13 +169,13 @@ launch=(systemd-run --quiet --collect --unit="$unit"
 if [[ ${OTTO_INSTALL_INNER:-} != 1 ]]; then
 	if [[ -z $run ]]; then
 		# By hand: wait for the unit and show its output here.
-		exec "${launch[@]}" --wait --pipe "$0" "$app" "$release"
+		exec "${launch[@]}" --wait --pipe "$0" "${mode[@]}" "$app" "$release"
 	fi
 	# For otto: make the run's folder, start the unit and return.
 	install -d -m 755 "$STATE" "$STATE/runs"
 	mkdir -m 750 "$STATE/runs/$run" 2>/dev/null || refuse "run $run already exists"
 	chgrp "$RUN_GROUP" "$STATE/runs/$run" || refuse "couldn't give $RUN_GROUP the run's folder"
-	"${launch[@]}" "$0" "$app" "$release" "$run" || refuse "couldn't start the install unit"
+	"${launch[@]}" "$0" "${mode[@]}" "$app" "$release" "$run" || refuse "couldn't start the install unit"
 	say "otto-install: started $unit"
 	exit 0
 fi
@@ -166,12 +197,14 @@ exec > >(tee -a "${logs[@]}" --output-error=warn-nopipe) 2>&1
 tee_pid=$!
 work=
 fresh=
+building=
 # On any exit: drop the download and a site's folder that didn't go live, let tee write the last lines, then tell
 # otto how it ended. result.json appears in one step, after the log is
 # complete, so otto never reads half of either.
 # shellcheck disable=SC2329 # run by the EXIT trap
 finish() {
 	local code=$?
+	[[ -n $building ]] && clear_build
 	[[ -n $work ]] && rm -rf -- "$work"
 	[[ -n $fresh && $(readlink "$live") != "$fresh" ]] && rm -rf -- "$fresh"
 	exec >&- 2>&-
@@ -207,14 +240,12 @@ say "otto-install: $app $previous -> $release"
 
 work=$(mktemp -d "$STATE/$app/download.XXXXXX")
 
-# 1. Download and check, before anything changes.
-step "Downloading $asset from $repo $release"
+# 1. Download or build, and check, before anything changes.
 get=(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 --max-time 300)
 base="https://github.com/$repo/releases/download/$release"
 api="https://api.github.com/repos/$repo/releases"
 if ((private)); then
-	# A private release's files are only in GitHub's API, by number. The
-	# token goes to curl in a header file that only root can read. The API
+	# The token goes to curl in a header file that only root can read. The API
 	# redirects a download to another host, and curl doesn't send the header
 	# there.
 	command -v jq >/dev/null || refuse "$app needs jq: sudo apt install jq"
@@ -225,6 +256,9 @@ if ((private)); then
 	[[ $token =~ ^github_pat_[A-Za-z0-9_]{10,244}$ ]] || refuse "what otto saved isn't a GitHub token; save it again on its page"
 	(umask 077 && printf 'Authorization: Bearer %s\n' "$token" >"$work/auth")
 	unset token
+fi
+if ((private)) && [[ ${#mode[@]} -eq 0 ]]; then
+	# A private release's files are only in GitHub's API, by number.
 	"${get[@]}" -H "@$work/auth" -H 'Accept: application/vnd.github+json' \
 		-o "$work/release.json" "$api/tags/$release" ||
 		refuse "couldn't read the $release release of $repo; the token may have expired or not cover it"
@@ -239,14 +273,141 @@ download() {
 		"${get[@]}" -o "$work/$1" "$base/$1"
 	fi
 }
-for f in "$asset" "$asset.sha256"; do
-	download "$f" || refuse "couldn't download $f from the $release release"
-done
-rm -f -- "$work/auth"
-expected=$(awk 'NR == 1 { print $1 }' "$work/$asset.sha256")
-[[ $expected =~ ^[0-9a-f]{64}$ ]] || refuse "the release's checksum file isn't a sha256"
-actual=$(sha256sum "$work/$asset" | awk '{ print $1 }')
-[[ $actual == "$expected" ]] || refuse "checksum mismatch: the release says $expected, the download is $actual"
+
+# Keeps the build's network step to the internet: nothing on this server
+# (the second rule), no other container, private network, tailnet or cloud
+# metadata (the first).
+wall=(DOCKER-USER -i "$BRIDGE" -d "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16" -j REJECT)
+door=(INPUT -i "$BRIDGE" -j REJECT)
+fence() { iptables -w -I "${wall[@]}" && iptables -w -I "${door[@]}"; }
+unfence() {
+	while iptables -w -D "${wall[@]}"; do :; done
+	while iptables -w -D "${door[@]}"; do :; done
+} >/dev/null 2>&1
+
+# Takes away everything a build leaves outside $work, also one that a power
+# cut left behind. Only called while holding the lock.
+clear_build() {
+	local d
+	docker rm -f "$BOX" >/dev/null 2>&1
+	unfence
+	docker network rm "$BOX" >/dev/null 2>&1
+	for d in "$STATE/$app"/download.*/build; do
+		if mountpoint -q "$d"; then umount "$d" || umount -l "$d"; fi
+	done
+}
+
+build_failed() {
+	say "otto-install: $1; nothing changed"
+	exit 13
+}
+
+# Runs one step of the build in a container that sees only the scratch disk.
+# Its output is indented, stripped of control characters and cut at 1 MB.
+boxed() { # <network> <shell command> <docker options...>
+	local network=$1 command=$2 code began=$SECONDS
+	shift 2
+	{
+		timeout -k 5 "$BUILD_WAIT" docker run --rm --name "$BOX" --network "$network" \
+			--user "$BUILD_UID:$BUILD_UID" --read-only --cap-drop ALL --security-opt no-new-privileges \
+			--memory "${BUILD_MEMORY_MB}m" --memory-swap "${BUILD_MEMORY_MB}m" --cpus 1 --cpu-shares 256 \
+			--pids-limit 512 --oom-score-adj 500 --log-driver none --pull never \
+			--tmpfs /tmp:size=128m --mount "type=bind,src=$work/build,dst=/build" --workdir /build \
+			--env HOME=/build/home --env CI=1 --env NO_COLOR=1 --env ASTRO_TELEMETRY_DISABLED=1 "$@" \
+			--entrypoint bash "$BUILD_IMAGE" -c "$command" 2>&1 </dev/null |
+			{
+				head -c 1000000
+				(($(head -c 1 | wc -c) == 0)) || printf '\n(too much output; the rest is left out)\n'
+				cat >/dev/null
+			} | tr -d '\000-\010\013-\037\177' | sed -u 's/^/  /'
+		code=${PIPESTATUS[0]}
+	} 2>/dev/null # the shell's own word that a step was killed
+	docker rm -f "$BOX" >/dev/null 2>&1
+	if ((SECONDS - began >= BUILD_WAIT)); then
+		say "Stopped: it took more than $BUILD_WAIT seconds"
+	elif ((code == 137)); then
+		say "Stopped: it needed more than $BUILD_MEMORY_MB MB of memory"
+	fi
+	return "$code"
+}
+
+# Builds the newest commit on main and leaves its archive at $work/$asset.
+build_site() {
+	local commit subject free out
+	docker info >/dev/null 2>&1 || refuse "building needs Docker, and it isn't running here"
+	free=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo)
+	((free >= BUILD_MEMORY_MB)) || refuse "only $free MB of memory is free and a build may take $BUILD_MEMORY_MB"
+	building=1
+	clear_build
+
+	step "Getting the newest commit on main"
+	"${get[@]}" -H "@$work/auth" -H 'Accept: application/vnd.github+json' \
+		-o "$work/commit.json" "https://api.github.com/repos/$repo/commits/main" ||
+		refuse "couldn't read $repo; the token may have expired or not cover it"
+	commit=$(jq -r .sha "$work/commit.json")
+	[[ $commit =~ ^[0-9a-f]{40}$ ]] || refuse "GitHub didn't say what main's newest commit is"
+	[[ $commit == "${release#main-}"* ]] || refuse "main has a newer commit than $release now; build again"
+	subject=$(jq -r .commit.message "$work/commit.json" | head -n 1 | tr -cd '[:print:]' | cut -c 1-100)
+	say "$commit: $subject"
+	"${get[@]}" -H "@$work/auth" -H 'Accept: application/vnd.github+json' \
+		-o "$work/source.tar.gz" "https://api.github.com/repos/$repo/tarball/$commit" ||
+		refuse "couldn't download $commit"
+	rm -f -- "$work/auth"
+
+	docker image inspect "$BUILD_IMAGE" >/dev/null 2>&1 || {
+		step "Getting Node's image, this once"
+		timeout 180 docker pull --quiet "$BUILD_IMAGE" || refuse "couldn't get $BUILD_IMAGE"
+	}
+	# A disk of its own, so a build can't fill the server's.
+	if ! {
+		truncate -s "$BUILD_DISK" "$work/disk" &&
+			mkfs.ext4 -q -m 0 "$work/disk" &&
+			mkdir "$work/build" &&
+			mount -o loop,nosuid,nodev "$work/disk" "$work/build" &&
+			install -m 644 "$work/source.tar.gz" "$work/build/source.tar.gz" &&
+			chown "$BUILD_UID:$BUILD_UID" "$work/build"
+	}; then
+		refuse "couldn't make the build's disk"
+	fi
+
+	step "Installing packages, without running their scripts"
+	docker network create --driver bridge --opt "com.docker.network.bridge.name=$BRIDGE" "$BOX" >/dev/null ||
+		refuse "couldn't make the build's network"
+	fence || refuse "couldn't fence off the build's network"
+	# In the environment, not as a flag: npm installs a package from git with
+	# an npm of its own, which wouldn't get the flag.
+	boxed "$BOX" 'mkdir site home && tar -xzf source.tar.gz -C site --strip-components=1 &&
+		cd site && npm ci --no-audit --no-fund' \
+		--dns 1.1.1.1 --dns 8.8.8.8 \
+		--env npm_config_ignore_scripts=true --env npm_config_update_notifier=false ||
+		build_failed "couldn't install the site's packages"
+
+	step "Building the site, with no network"
+	boxed none 'cd site && scripts/release.sh pack' --env "COMMIT=$commit" ||
+		build_failed "the site didn't build"
+
+	# Nothing runs in there any more, so what's checked here can't change.
+	out="$work/build/site/release/$asset"
+	[[ -f $out && $(realpath -- "$out") == "$(realpath -- "$work")/build/site/release/$asset" ]] ||
+		build_failed "the build left no $asset"
+	(($(stat -c %s "$out") <= SITE_BYTES)) || build_failed "the build's $asset is too big"
+	cp -- "$out" "$work/$asset" || build_failed "couldn't copy the build's $asset"
+	say "Built $commit here"
+}
+
+if [[ ${#mode[@]} -ne 0 ]]; then
+	build_site
+else
+	step "Downloading $asset from $repo $release"
+	for f in "$asset" "$asset.sha256"; do
+		download "$f" || refuse "couldn't download $f from the $release release"
+	done
+	rm -f -- "$work/auth"
+	expected=$(awk 'NR == 1 { print $1 }' "$work/$asset.sha256")
+	[[ $expected =~ ^[0-9a-f]{64}$ ]] || refuse "the release's checksum file isn't a sha256"
+	actual=$(sha256sum "$work/$asset" | awk '{ print $1 }')
+	[[ $actual == "$expected" ]] || refuse "checksum mismatch: the release says $expected, the download is $actual"
+fi
 
 # The end of a good install: record what runs, drop what's too old, and stop.
 installed() {
@@ -273,6 +434,9 @@ installed() {
 # the file is the one GitHub has; this says unpacking it as root can't write
 # anywhere else. Names are listed escaped, so each entry is one line.
 check_archive() {
+	# First its size, so nothing below reads or lists without end.
+	(($(gzip -dc "$1" 2>/dev/null | head -c $((SITE_BYTES * 2)) | wc -c) < SITE_BYTES * 2)) ||
+		refuse "the archive unpacks to more than a site should"
 	tar -tvzf "$1" --numeric-owner --quoting-style=escape >"$work/entries" 2>/dev/null ||
 		refuse "the download isn't a tar.gz"
 	tar -tzf "$1" --quoting-style=escape >"$work/names" 2>/dev/null ||
@@ -342,7 +506,7 @@ install_site() {
 }
 
 if [[ $kind == site ]]; then
-	say "sha256 $actual matches"
+	[[ ${#mode[@]} -ne 0 ]] || say "sha256 $actual matches"
 	install_site
 	find "$sites" -mindepth 1 -maxdepth 1 -type d -name '*Z-main-*' ! -path "$fresh" | sort | head -n -"$KEEP" |
 		while read -r old; do rm -rf -- "$old"; done
