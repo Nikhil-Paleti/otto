@@ -16,7 +16,7 @@
 {#if deploys.length}
   <ListGroup title="History" count={deploys.length}>
     {#each deploys as d (d.id)}
-      <ListRow selected={d.id === selected} onclick={() => onopen(d.id)}>
+      <ListRow current={d.id === selected} onclick={() => onopen(d.id)}>
         <span class="what">
           <strong>{d.app}</strong>
           {d.kind === 'rollback' ? 'rolled back to' : d.kind === 'build' ? 'built here, to' : 'to'}
@@ -26,7 +26,7 @@
           {d.by_user}, <RelativeTime value={d.started_at} />
         {/snippet}
         {#snippet end()}
-          <Badge color={STATUS[d.status].badge}>{STATUS[d.status].label}</Badge>
+          <Badge color={STATUS[d.status].badge}>{STATUS[d.status].short}</Badge>
         {/snippet}
       </ListRow>
     {/each}
@@ -38,6 +38,7 @@
 <style>
   .mono {
     font-family: var(--mica-font-mono);
+    letter-spacing: 0;
   }
   .what {
     display: inline-flex;

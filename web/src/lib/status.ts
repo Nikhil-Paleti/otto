@@ -2,15 +2,34 @@
 import type { DotState } from 'mica';
 import type { AppView, DeployStatus, Release } from './types';
 
-export const STATUS: Record<DeployStatus, { label: string; dot: DotState; badge: string }> = {
-  running: { label: 'Running', dot: 'busy', badge: 'info' },
-  ok: { label: 'Deployed', dot: 'ok', badge: 'ok' },
-  rolled_back: { label: 'Rolled back by itself', dot: 'warn', badge: 'warn' },
-  broken: { label: "Failed, couldn't roll back", dot: 'error', badge: 'danger' },
-  refused: { label: 'Refused, nothing changed', dot: 'off', badge: 'gray' },
-  build_failed: { label: 'Build failed, nothing changed', dot: 'error', badge: 'danger' },
-  failed: { label: 'Failed', dot: 'error', badge: 'danger' },
-  interrupted: { label: 'otto restarted mid-deploy', dot: 'warn', badge: 'warn' },
+/** `short` is for a history row, where the app's name needs the room on a phone. */
+export const STATUS: Record<
+  DeployStatus,
+  { label: string; short: string; dot: DotState; badge: string }
+> = {
+  running: { label: 'Running', short: 'Running', dot: 'busy', badge: 'info' },
+  ok: { label: 'Deployed', short: 'Deployed', dot: 'ok', badge: 'ok' },
+  rolled_back: { label: 'Rolled back by itself', short: 'Rolled back', dot: 'warn', badge: 'warn' },
+  broken: {
+    label: "Failed, couldn't roll back",
+    short: "Couldn't roll back",
+    dot: 'error',
+    badge: 'danger',
+  },
+  refused: { label: 'Refused, nothing changed', short: 'Refused', dot: 'off', badge: 'gray' },
+  build_failed: {
+    label: 'Build failed, nothing changed',
+    short: 'Build failed',
+    dot: 'error',
+    badge: 'danger',
+  },
+  failed: { label: 'Failed', short: 'Failed', dot: 'error', badge: 'danger' },
+  interrupted: {
+    label: 'otto restarted mid-deploy',
+    short: 'Interrupted',
+    dot: 'warn',
+    badge: 'warn',
+  },
 };
 
 /** The short commit hash in a `main-<hash>` tag. */
