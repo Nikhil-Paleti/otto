@@ -108,7 +108,7 @@
 
 <main>
   <PageHeader title="otto" description="Deploy the newest build of your apps.">
-    {#snippet icon()}<AppMark name="otto" src="/mark.svg" size={16} decorative />{/snippet}
+    {#snippet icon()}<AppMark name="otto" src="/mark.svg" color="#0090ff" size={24} decorative />{/snippet}
     {#snippet actions()}
       {#if signOutUrl}<Button variant="ghost" href={signOutUrl}>Sign out</Button>{/if}
     {/snippet}
