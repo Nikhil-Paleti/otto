@@ -259,7 +259,7 @@ serves() {
 		fi
 		sleep 1
 	done
-	[[ -s $work/why ]] && say "Last try: $(tail -n 1 "$work/why")"
+	[[ -s $work/why ]] && say "Last try: $(head -n 1 "$work/why")"
 	return 1
 }
 
