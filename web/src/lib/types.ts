@@ -5,6 +5,8 @@ export interface Release {
   title: string;
   published_at: string | null;
   url: string;
+  /** A static site's files, not a program. */
+  site: boolean;
 }
 
 export type DeployStatus =

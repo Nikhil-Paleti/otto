@@ -37,6 +37,13 @@ export function rollbackTarget(app: AppView): Release | null {
   return app.releases[at + 1] ?? null;
 }
 
+/** What a deploy of this release does, for the question before it starts. */
+export function whatHappens(app: AppView, release: Release): string {
+  return release.site
+    ? `otto puts the new files beside the old ones, switches ${app.name} over and loads its homepage. Nothing stops, and the old files go back by themselves if the homepage doesn't load.`
+    : `${app.name} stops for a few seconds while its binary is swapped. otto backs up the binary and database first and puts them back by itself if the new one doesn't come up healthy.`;
+}
+
 /** Whether Deploy latest has anything to do. */
 export function canDeployLatest(app: AppView): boolean {
   return !!app.latest && app.current !== app.latest.tag;

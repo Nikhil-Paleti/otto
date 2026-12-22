@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { canDeployLatest, rollbackTarget, shortTag, standing } from './status';
+import { canDeployLatest, rollbackTarget, shortTag, standing, whatHappens } from './status';
 import type { AppView, Release } from './types';
 
-const rel = (tag: string): Release => ({ tag, title: tag, published_at: null, url: '' });
+const rel = (tag: string): Release => ({ tag, title: tag, published_at: null, url: '', site: false });
 
 function app(current: string | null, tags: string[]): AppView {
   const releases = tags.map(rel);
@@ -39,6 +39,13 @@ describe('status', () => {
     expect(rollbackTarget(app('main-aaaaaaa', ['main-bbbbbbb', 'main-aaaaaaa']))).toBeNull();
     expect(rollbackTarget(app(null, ['main-bbbbbbb', 'main-aaaaaaa']))).toBeNull();
     expect(rollbackTarget(app('main-zzzzzzz', ['main-bbbbbbb']))).toBeNull();
+  });
+
+  it('says what a deploy does to an app and to a site', () => {
+    const a = app(null, []);
+    const r = rel('main-bbbbbbb');
+    expect(whatHappens(a, r)).toContain('stops for a few seconds');
+    expect(whatHappens(a, { ...r, site: true })).toContain('Nothing stops');
   });
 
   it('offers Deploy latest only when it would change something', () => {

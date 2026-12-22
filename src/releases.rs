@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::apps::{App, Apps, asset_name, is_release_tag};
+use crate::apps::{App, Apps, asset_name, is_release_tag, site_asset_name};
 
 /// GitHub's API, unless a test points otto elsewhere.
 pub const GITHUB_API: &str = "https://api.github.com";
@@ -41,6 +41,9 @@ pub struct Release {
     pub published_at: Option<String>,
     /// The release's page on GitHub.
     pub url: String,
+    /// It's a static site's files, not a program: deploying it swaps a
+    /// folder and stops nothing.
+    pub site: bool,
 }
 
 /// The last answer about one app.
@@ -191,18 +194,20 @@ async fn fetch_page(
 }
 
 /// The releases otto can install: published, tagged `main-<hash>`, with the
-/// binary and its checksum attached. Newest first by publish date, whatever
-/// order GitHub listed them in.
+/// app's binary or, for a static site, its archive attached, and that file's
+/// checksum. Newest first by publish date, whatever order GitHub listed them
+/// in.
 fn installable(app: &str, all: Vec<GhRelease>) -> Vec<Release> {
+    let has_with_checksum = |r: &GhRelease, file: &str| {
+        let has = |n: &str| r.assets.iter().any(|a| a.name == n);
+        has(file) && has(&format!("{file}.sha256"))
+    };
     let binary = asset_name(app);
-    let checksum = format!("{binary}.sha256");
+    let archive = site_asset_name(app);
     let mut ok: Vec<GhRelease> = all
         .into_iter()
         .filter(|r| !r.draft && is_release_tag(&r.tag_name))
-        .filter(|r| {
-            let has = |n: &str| r.assets.iter().any(|a| a.name == n);
-            has(&binary) && has(&checksum)
-        })
+        .filter(|r| has_with_checksum(r, &binary) || has_with_checksum(r, &archive))
         .collect();
     // GitHub writes every time in UTC with a Z, so the text sorts as the
     // time does. A release with no date goes last.
@@ -210,6 +215,7 @@ fn installable(app: &str, all: Vec<GhRelease>) -> Vec<Release> {
     ok.into_iter()
         .take(KEEP)
         .map(|r| Release {
+            site: !has_with_checksum(&r, &binary),
             title: r
                 .name
                 .map(|n| n.trim().chars().take(200).collect::<String>())
@@ -251,10 +257,27 @@ mod tests {
         let tags: Vec<_> = got.iter().map(|r| r.tag.as_str()).collect();
         assert_eq!(tags, ["main-aaaaaaa", "main-ddddddd"]);
         assert_eq!(got[0].title, "Newest");
+        assert!(!got[0].site);
         assert_eq!(
             got[1].title, "main-ddddddd",
             "a blank name falls back to the tag"
         );
+    }
+
+    #[test]
+    fn lists_a_static_sites_archives() {
+        let all = gh(serde_json::json!([
+            {"tag_name": "main-aaaaaaa", "html_url": "https://x/1", "assets": [
+                {"name": "website.tar.gz"}, {"name": "website.tar.gz.sha256"}]},
+            {"tag_name": "main-bbbbbbb", "html_url": "https://x/2", "assets": [
+                {"name": "website.tar.gz"}]},
+            {"tag_name": "main-ccccccc", "html_url": "https://x/3", "assets": [
+                {"name": "slate.tar.gz"}, {"name": "slate.tar.gz.sha256"}]}
+        ]));
+        let got = installable("website", all);
+        assert_eq!(got.len(), 1, "only the one with its archive and checksum");
+        assert_eq!(got[0].tag, "main-aaaaaaa");
+        assert!(got[0].site);
     }
 
     #[test]
