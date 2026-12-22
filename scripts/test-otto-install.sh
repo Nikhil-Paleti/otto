@@ -86,6 +86,14 @@ https://github.com/*/releases/download/*)
 *) exit 6 ;;
 esac
 F
+# runuser: the checks aren't root, so just run the command.
+fake runuser <<'F'
+#!/bin/bash
+echo "runuser $*" >>"$ROOT/runuser-calls"
+while [[ $1 != -- ]]; do shift; done
+shift
+exec "$@"
+F
 fake journalctl <<'F'
 #!/bin/bash
 echo "slate: pretend log line"
@@ -103,7 +111,6 @@ sed -e "s|^export PATH=|export PATH=$root/fakebin:|" \
 	-e "s|db=/var/lib/[a-z]*/|db=$root/data/|" \
 	-e "s|=/var/www/|=$root/www/|" \
 	-e "s|^TOKEN_FILE=.*|TOKEN_FILE=$root/token|" \
-	-e "s|'%u %a'|'0 %a'|" \
 	"$here/deploy/otto-install" >"$root/otto-install"
 chmod 755 "$root/otto-install"
 export ROOT=$root TOKEN=github_pat_pretend0123456789
@@ -273,8 +280,13 @@ expect "the token is in no log, output or command line" \
 
 before_site='rm "$root/token"'
 check_site "refuses a private repository without a token" 12 main-5555555
-before_site='chmod 644 "$root/token"'
-check_site "refuses a token others can read" 12 main-5555555
+expect "it says where to add one" 'grep -q "on otto.s page" "$root/out"'
+expect "it read the file as otto, not as root" 'grep -q "^runuser -u otto -- head" "$root/runuser-calls"'
+before_site='echo "root:secret line" >"$root/other"; ln -sf "$root/other" "$root/token"'
+check_site "refuses a token file that leads to something else" 12 main-5555555
+expect "without showing what it holds" '! grep -rq "secret line" "$root/out" "$root/state"'
+before_site='rm "$root/token"; mkfifo "$root/token"'
+check_site "gives up on a token file that never ends" 12 main-5555555
 before_site='echo github_pat_expired0123456789 >"$root/token"'
 check_site "refuses when GitHub refuses the token" 12 main-5555555
 expect "it says why, without the token" 'grep -q "may have expired" "$root/out" && ! grep -q github_pat "$root/out"'
