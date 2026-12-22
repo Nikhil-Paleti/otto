@@ -114,41 +114,43 @@
     {/snippet}
   </PageHeader>
 
-  {#if signedOut}
-    <EmptyState title="You're signed out">
-      {#snippet action()}<Button onclick={() => location.reload()}>Sign in again</Button>{/snippet}
-    </EmptyState>
-  {:else if apps === null}
-    {#if problem}
-      <EmptyState title="otto isn't answering" description={problem}>
-        {#snippet action()}<Button onclick={load}>Try again</Button>{/snippet}
+  <div class="content">
+    {#if signedOut}
+      <EmptyState title="You're signed out">
+        {#snippet action()}<Button onclick={() => location.reload()}>Sign in again</Button>{/snippet}
       </EmptyState>
+    {:else if apps === null}
+      {#if problem}
+        <EmptyState title="otto isn't answering" description={problem}>
+          {#snippet action()}<Button onclick={load}>Try again</Button>{/snippet}
+        </EmptyState>
+      {:else}
+        <SkeletonRows count={4} label="Loading apps" />
+      {/if}
     {:else}
-      <SkeletonRows count={4} label="Loading apps" />
-    {/if}
-  {:else}
-    <section class="apps">
-      {#each apps as app (app.name)}
-        <AppCard {app} {busy} refreshing={refreshing === app.name} ondeploy={ask} onbuild={askBuild} onrefresh={refresh} onopen={(id) => (watching = id)} />
-      {/each}
-    </section>
+      <section class="apps">
+        {#each apps as app (app.name)}
+          <AppCard {app} {busy} refreshing={refreshing === app.name} ondeploy={ask} onbuild={askBuild} onrefresh={refresh} onopen={(id) => (watching = id)} />
+        {/each}
+      </section>
 
-    {#if watching !== null}
-      <DeployLog id={watching} onclose={() => (watching = null)} onfinished={finished} />
-    {/if}
+      {#if watching !== null}
+        <DeployLog id={watching} onclose={() => (watching = null)} onfinished={finished} />
+      {/if}
 
-    {#if token?.apps.length}
-      <GithubToken
-        status={token}
-        onchange={(t) => {
-          token = t;
-          void load();
-        }}
-      />
-    {/if}
+      {#if token?.apps.length}
+        <GithubToken
+          status={token}
+          onchange={(t) => {
+            token = t;
+            void load();
+          }}
+        />
+      {/if}
 
-    <History deploys={history} selected={watching} onopen={(id) => (watching = id)} />
-  {/if}
+      <History deploys={history} selected={watching} onopen={(id) => (watching = id)} />
+    {/if}
+  </div>
 </main>
 
 {#if asking}
@@ -178,14 +180,18 @@
 <Toaster />
 
 <style>
+  /* The header has side padding of its own; the rest gets the same, so
+     cards, log and history start where the title does. */
   main {
     max-width: var(--page-width);
     margin: 0 auto;
-    padding: var(--mica-space-4) var(--mica-space-4)
-      calc(var(--mica-space-8) + env(safe-area-inset-bottom));
+    padding-bottom: calc(var(--mica-space-8) + env(safe-area-inset-bottom));
+  }
+  .content {
     display: flex;
     flex-direction: column;
     gap: var(--mica-space-6);
+    padding: var(--mica-space-2) var(--mica-space-4) 0;
   }
   .apps {
     display: flex;
