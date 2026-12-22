@@ -23,6 +23,12 @@
 # /healthz. If any step after the stop fails, it puts the old binary and
 # database back and starts the app again.
 #
+# A static site (kind=site below) has no binary, service or database: its
+# release is a tar.gz of the built files. Steps: download and check, unpack
+# into a new folder beside the old ones, point the live path (a symlink) at
+# it, and fetch the homepage. If the homepage isn't the new one, the symlink
+# goes back to the old folder.
+#
 # Exit codes, which otto shows (with a <run>, the code is in result.json;
 # the command itself exits 0 once the unit has started, or 12):
 #   0   installed and healthy
@@ -43,9 +49,13 @@ export LC_ALL=C
 
 # Where otto-install keeps what each app runs, its backups and its logs.
 STATE=/var/lib/otto-install
-# Backups kept per app (each is a binary and a copy of the database).
+# Backups kept per app (each is a binary and a copy of the database, or for
+# a site, its folder of files).
 KEEP=5
-# Seconds to wait for /healthz after a start.
+# The most a site may unpack to, in bytes and in files.
+SITE_BYTES=$((500 * 1024 * 1024))
+SITE_FILES=20000
+# Seconds to wait for /healthz after a start, or for a site's homepage.
 HEALTH_WAIT=30
 # The group that may read a run's folder: the user otto runs as.
 RUN_GROUP=otto
@@ -70,6 +80,7 @@ run=${3:-}
 # The apps otto may deploy, and where each one lives. Nothing else can be
 # installed. Add an app here (and to OTTO_APPS) once it has done its first
 # install by hand.
+kind=app
 case $app in
 slate)
 	repo=Nikhil-Paleti/slate
@@ -92,9 +103,18 @@ otto)
 	db=/var/lib/otto/otto.db
 	health=http://127.0.0.1:8003/healthz
 	;;
+website)
+	kind=site
+	repo=Nikhil-Paleti/nikhil-paleti.github.io
+	# What Caddy serves: a symlink to the live folder in $sites.
+	live=/var/www/nikhilpaleti.com
+	sites=/var/www/nikhilpaleti.com.releases
+	host=nikhilpaleti.com
+	;;
 *) refuse "otto doesn't deploy $app" ;;
 esac
 asset="$app-x86_64-linux-musl"
+[[ $kind == app ]] || asset="$app.tar.gz"
 
 # otto runs in a sandbox and may restart (it restarts on purpose when it
 # installs itself); the install must outlive both. So the first run starts
@@ -135,13 +155,15 @@ fi
 exec > >(tee -a "${logs[@]}" --output-error=warn-nopipe) 2>&1
 tee_pid=$!
 work=
-# On any exit: drop the download, let tee write the last lines, then tell
+fresh=
+# On any exit: drop the download and a site's folder that didn't go live, let tee write the last lines, then tell
 # otto how it ended. result.json appears in one step, after the log is
 # complete, so otto never reads half of either.
 # shellcheck disable=SC2329 # run by the EXIT trap
 finish() {
 	local code=$?
 	[[ -n $work ]] && rm -rf -- "$work"
+	[[ -n $fresh && $(readlink "$live") != "$fresh" ]] && rm -rf -- "$fresh"
 	exec >&- 2>&-
 	wait "$tee_pid" 2>/dev/null
 	if [[ -n ${rundir:-} ]]; then
@@ -159,8 +181,13 @@ trap 'say "otto-install: stopped before it finished; check $app now"; exit 11' T
 exec 9>/run/otto-install.lock
 flock -n 9 || refuse "another install is running"
 
-[[ -x $bin ]] || refuse "$app isn't installed here yet; do its first install by hand (docs/setup.md in otto)"
-systemctl cat "$service.service" >/dev/null 2>&1 || refuse "there's no $service service"
+if [[ $kind == site ]]; then
+	[[ -L $live && -d $live && -d $sites ]] ||
+		refuse "$live isn't a symlink into $sites yet; do that step by hand first (docs/setup.md in otto)"
+else
+	[[ -x $bin ]] || refuse "$app isn't installed here yet; do its first install by hand (docs/setup.md in otto)"
+	systemctl cat "$service.service" >/dev/null 2>&1 || refuse "there's no $service service"
+fi
 
 previous=$(cat "$STATE/$app/current" 2>/dev/null || true)
 [[ $previous =~ ^main-[0-9a-f]{7,40}$ ]] || previous=unknown
@@ -182,6 +209,108 @@ expected=$(awk 'NR == 1 { print $1 }' "$work/$asset.sha256")
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || refuse "the release's checksum file isn't a sha256"
 actual=$(sha256sum "$work/$asset" | awk '{ print $1 }')
 [[ $actual == "$expected" ]] || refuse "checksum mismatch: the release says $expected, the download is $actual"
+
+# The end of a good install: record what runs, drop what's too old, and stop.
+installed() {
+	printf '%s\n' "$release" >"$STATE/$app/current.new" && mv -f "$STATE/$app/current.new" "$STATE/$app/current"
+	chmod 644 "$STATE/$app/current"
+
+	# Keep the newest backups and logs. (A site has none in backups: its old
+	# folders are pruned below, never the live one or one made by hand.)
+	find "$STATE/$app/backups" -mindepth 1 -maxdepth 1 -type d | sort | head -n -"$KEEP" |
+		while read -r old; do rm -rf -- "$old"; done
+	find "$STATE/logs" -mindepth 1 -maxdepth 1 -type f -name '*.log' | sort | head -n -50 |
+		while read -r old; do rm -f -- "$old"; done
+	# Runs are named <deploy>-<time>; keep the newest by time, never this one.
+	find "$STATE/runs" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null |
+		grep -E '^[0-9]+-[0-9]+$' | grep -vxF -- "$run" | sort -t- -k2,2n | head -n -"$KEEP_RUNS" |
+		while read -r old; do rm -rf -- "${STATE:?}/runs/$old"; done
+
+	step "Done: $app runs $release"
+	exit 0
+}
+
+# Reads the archive's list of contents and refuses it unless every entry is
+# a plain file or folder inside the archive's own root. The checksum says
+# the file is the one GitHub has; this says unpacking it as root can't write
+# anywhere else. Names are listed escaped, so each entry is one line.
+check_archive() {
+	tar -tvzf "$1" --numeric-owner --quoting-style=escape >"$work/entries" 2>/dev/null ||
+		refuse "the download isn't a tar.gz"
+	tar -tzf "$1" --quoting-style=escape >"$work/names" 2>/dev/null ||
+		refuse "the download isn't a tar.gz"
+	! grep -qv '^[-d]' "$work/entries" ||
+		refuse "the archive holds a link or a special file; a site is only files and folders"
+	! grep -qE '^/|(^|/)\.\.(/|$)|[\\]' "$work/names" ||
+		refuse "the archive holds a path that leaves its folder"
+	awk -v most="$SITE_BYTES" -v files="$SITE_FILES" \
+		'{ sum += $3 } END { exit !(sum <= most && NR <= files) }' "$work/entries" ||
+		refuse "the archive unpacks to more than a site should"
+}
+
+# Whether Caddy, on this machine, answers the homepage with exactly the
+# index.html in folder $1.
+serves() {
+	local i
+	for ((i = 0; i < HEALTH_WAIT; i++)); do
+		if curl -fsS --max-time 5 --resolve "$host:443:127.0.0.1" -o "$work/homepage" "https://$host/" 2>"$work/why" &&
+			cmp -s "$work/homepage" "$1/index.html"; then
+			return 0
+		fi
+		sleep 1
+	done
+	[[ -s $work/why ]] && say "Last try: $(head -n 1 "$work/why")"
+	return 1
+}
+
+# Points the live path at folder $1 in one step, so no request finds it missing.
+point_at() {
+	ln -sfn -- "$1" "$live.otto-new" && mv -fT -- "$live.otto-new" "$live"
+}
+
+install_site() {
+	local old
+	old=$(readlink -- "$live")
+	step "Unpacking into $sites"
+	check_archive "$work/$asset"
+	fresh="$sites/$(date -u +%Y%m%dT%H%M%SZ)-$release"
+	mkdir -m 755 "$fresh" || {
+		fresh=
+		refuse "couldn't make a folder in $sites"
+	}
+	# -m: files are dated now, not when they were built. Caddy's ETags come
+	# from a file's date and size, so browsers never mistake old for new.
+	tar -xzf "$work/$asset" -C "$fresh" -m --no-same-owner --no-same-permissions ||
+		refuse "couldn't unpack the archive"
+	find "$fresh" -type d -exec chmod 755 {} + || refuse "couldn't set the folders' permissions"
+	find "$fresh" -type f -exec chmod 644 {} + || refuse "couldn't set the files' permissions"
+	[[ -s $fresh/index.html ]] || refuse "the archive has no index.html"
+
+	step "Switching $live to $release"
+	local why="couldn't switch $live"
+	if point_at "$fresh"; then
+		step "Waiting for https://$host/"
+		serves "$fresh" && return 0
+		why="https://$host/ doesn't show the new homepage after ${HEALTH_WAIT}s"
+	fi
+	say "otto-install: $why"
+	step "Rolling back to $before"
+	if point_at "$old" && serves "$live"; then
+		say "otto-install: $app is back on $before and its homepage loads"
+		exit 10
+	fi
+	say "otto-install: ROLLBACK FAILED. $app may be down. Its old files are in $old"
+	exit 11
+}
+
+if [[ $kind == site ]]; then
+	say "sha256 $actual matches"
+	install_site
+	find "$sites" -mindepth 1 -maxdepth 1 -type d -name '*Z-main-*' ! -path "$fresh" | sort | head -n -"$KEEP" |
+		while read -r old; do rm -rf -- "$old"; done
+	installed
+fi
+
 [[ $(head -c 4 "$work/$asset" | od -An -tx1 | tr -d ' \n') == 7f454c46 ]] ||
 	refuse "the download isn't a Linux program"
 say "sha256 $actual matches"
@@ -261,19 +390,4 @@ systemctl start "$service" || rollback "$service didn't start"
 # 4. Health.
 step "Waiting for $health"
 healthy || rollback "$service isn't healthy after ${HEALTH_WAIT}s"
-
-printf '%s\n' "$release" >"$STATE/$app/current.new" && mv -f "$STATE/$app/current.new" "$STATE/$app/current"
-chmod 644 "$STATE/$app/current"
-
-# Keep the newest backups and logs.
-find "$STATE/$app/backups" -mindepth 1 -maxdepth 1 -type d | sort | head -n -"$KEEP" |
-	while read -r old; do rm -rf -- "$old"; done
-find "$STATE/logs" -mindepth 1 -maxdepth 1 -type f -name '*.log' | sort | head -n -50 |
-	while read -r old; do rm -f -- "$old"; done
-# Runs are named <deploy>-<time>; keep the newest by time, never this one.
-find "$STATE/runs" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null |
-	grep -E '^[0-9]+-[0-9]+$' | grep -vxF -- "$run" | sort -t- -k2,2n | head -n -"$KEEP_RUNS" |
-	while read -r old; do rm -rf -- "${STATE:?}/runs/$old"; done
-
-step "Done: $app runs $release"
-exit 0
+installed

@@ -56,6 +56,12 @@ while (($#)); do
 	shift
 done
 case $url in
+https://nikhilpaleti.com/)
+	# Caddy: the live folder's homepage, unless the page says it's broken.
+	page="$ROOT/www/nikhilpaleti.com/index.html"
+	if [[ -e $ROOT/caddy-down ]] || ! [[ -e $page ]] || grep -q broken "$page"; then exit 22; fi
+	cp "$page" "$out"
+	;;
 */healthz) grep -q healthy "$ROOT/running" 2>/dev/null && echo '{"ok": true}' || exit 22 ;;
 https://github.com/*/releases/download/*)
 	rel=${url#*/releases/download/}
@@ -80,6 +86,7 @@ sed -e "s|^export PATH=|export PATH=$root/fakebin:|" \
 	-e "s|/run/otto-install.lock|$root/lock|" \
 	-e "s|bin=/usr/local/bin/|bin=$root/bin/|" \
 	-e "s|db=/var/lib/[a-z]*/|db=$root/data/|" \
+	-e "s|=/var/www/|=$root/www/|" \
 	"$here/deploy/otto-install" >"$root/otto-install"
 chmod 755 "$root/otto-install"
 export ROOT=$root
@@ -189,6 +196,121 @@ for i in $(seq 1 52); do mkdir "$root/state/runs/$i-$((1700000000 + i))"; done
 "$root/otto-install" slate main-1111111 99-1600000000 >/dev/null 2>&1
 expect "keeps the newest 50 runs and this one" \
 	'[[ $(ls "$root/state/runs" | wc -l) == 51 && -d $root/state/runs/99-1600000000 && ! -e $root/state/runs/2-1700000002 && -d $root/state/runs/3-1700000003 ]]'
+
+# A static site: a tar.gz unpacked beside the old folders, and a symlink.
+www="$root/www/nikhilpaleti.com"
+site_release() { # <tag>: packs $root/dist, the way the site's workflow does
+	mkdir -p "$root/releases/$1"
+	tar -czf "$root/releases/$1/website.tar.gz" -C "$root/dist" .
+	sum_site "$1"
+}
+sum_site() { (cd "$root/releases/$1" && sha256sum website.tar.gz >website.tar.gz.sha256); }
+new_dist() {
+	rm -rf "$root/dist"
+	mkdir -p "$root/dist/blog"
+	echo "$1" >"$root/dist/index.html"
+	echo post >"$root/dist/blog/index.html"
+}
+reset_site() {
+	reset
+	rm -rf "$root/www" "$root/caddy-down"
+	mkdir -p "$www.releases/by-hand"
+	echo "old page" >"$www.releases/by-hand/index.html"
+	ln -s "$www.releases/by-hand" "$www"
+}
+check_site() {
+	local name=$1 want=$2
+	reset_site
+	[[ -z ${before_site:-} ]] || eval "$before_site"
+	"$root/otto-install" website "$3" >"$root/out" 2>&1
+	local got=$?
+	if [[ $got == "$want" ]]; then echo "ok   $name"; else
+		echo "FAIL $name: exit $got, wanted $want"
+		sed 's/^/     /' "$root/out"
+		failures=$((failures + 1))
+	fi
+}
+untouched='[[ $(readlink "$www") == "$www.releases/by-hand" && $(ls "$www.releases") == by-hand ]]'
+
+new_dist "new page"
+chmod 4777 "$root/dist/blog/index.html"
+touch -d 2001-01-01 "$root/dist/index.html"
+site_release main-5555555
+new_dist "broken page"
+site_release main-6666666
+new_dist "new page"
+rm "$root/dist/index.html"
+site_release main-7777777
+
+check_site "installs a site" 0 main-5555555
+expect "the live path shows the new files" '[[ $(cat "$www/index.html") == "new page" && $(cat "$www/blog/index.html") == post ]]'
+expect "the live path is a symlink to the release's folder" '[[ $(readlink "$www") == "$www.releases/"*Z-main-5555555 ]]'
+expect "the old folder is still there" '[[ -e $www.releases/by-hand/index.html ]]'
+expect "it records what runs" '[[ $(cat "$root/state/website/current") == main-5555555 ]]'
+expect "files are plain, readable and dated now" \
+	'[[ $(stat -c %a "$www/blog/index.html" "$www/blog/" | xargs) == "644 755" && $(stat -c %Y "$www/index.html") -gt 1700000000 ]]'
+expect "no service was touched" '! grep -q . "$root/calls" 2>/dev/null'
+
+check_site "rolls a site back when its homepage doesn't load" 10 main-6666666
+expect "the live path is back on the old folder, and the new one is gone" "$untouched"
+expect "nothing is recorded" '[[ ! -e $root/state/website/current ]]'
+
+before_site='touch "$root/caddy-down"'
+check_site "says so when the old homepage doesn't load either" 11 main-5555555
+expect "the live path is back on the old folder" "$untouched"
+before_site=
+
+check_site "refuses a site with no homepage" 12 main-7777777
+expect "nothing changed" "$untouched"
+
+before_site='rm "$www"; mv "$www.releases/by-hand" "$www"'
+check_site "refuses a live path that's still a plain folder" 12 main-5555555
+expect "the folder is untouched" '[[ ! -L $www && $(cat "$www/index.html") == "old page" ]]'
+before_site=
+
+# Archives that try to write outside their folder. $root/dist is left as a
+# good site each time, so only the bad entry can be why it's refused.
+evil() { # <what> <tar arguments...>
+	local what=$1
+	shift
+	mkdir -p "$root/releases/main-9999999"
+	tar -czPf "$root/releases/main-9999999/website.tar.gz" -C "$root/dist" "$@"
+	sum_site main-9999999
+	rm -f "$root/evil"
+	check_site "refuses $what" 12 main-9999999
+	expect "because of what the archive holds" 'grep -q "the archive holds a" "$root/out"'
+	expect "nothing changed or escaped" "$untouched"' && [[ ! -e $root/evil ]]'
+}
+new_dist "new page"
+echo evil >"$root/evil"
+evil "a path that climbs out" . ../evil
+echo evil >"$root/evil"
+evil "an absolute path" . "$root/evil"
+ln -s /etc "$root/dist/etc"
+evil "a symlink" .
+rm "$root/dist/etc"
+ln "$root/dist/index.html" "$root/dist/again.html"
+evil "a hard link" .
+rm "$root/dist/again.html"
+mkfifo "$root/dist/pipe"
+evil "a special file" .
+rm "$root/dist/pipe"
+
+mkdir -p "$root/releases/main-8888888"
+echo "not an archive" >"$root/releases/main-8888888/website.tar.gz"
+sum_site main-8888888
+check_site "refuses a file that isn't an archive" 12 main-8888888
+truncate -s 501M "$root/dist/big"
+site_release main-8888888
+check_site "refuses an archive that unpacks to too much" 12 main-8888888
+expect "nothing changed" "$untouched"
+rm "$root/dist/big"
+
+before_site='for i in 1 2 3 4 5 6 7; do mkdir "$www.releases/2026010${i}T000000Z-main-000000$i"; done'
+check_site "installs over older folders" 0 main-5555555
+expect "keeps the newest 5, the live one and the one made by hand" \
+	'[[ $(ls "$www.releases" | wc -l) == 7 && ! -e $www.releases/20260102T000000Z-main-0000002 && -d $www.releases/20260103T000000Z-main-0000003 ]]'
+before_site=
 
 echo
 if ((failures)); then
