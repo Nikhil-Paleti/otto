@@ -52,12 +52,13 @@ struct Args {
     github_api: String,
 
     /// The apps whose repositories are private, by name, comma-separated.
-    /// otto reads their releases with the token below, and no other app's.
+    /// otto reads their releases with the GitHub token the owner saves on
+    /// otto's page, and no other app's.
     #[arg(long, env = "OTTO_PRIVATE_APPS", value_delimiter = ',')]
     private_apps: Vec<String>,
 
-    /// File holding a read-only GitHub token for the private apps. Must be
-    /// `chmod 600`, like the proxy's secret.
+    /// Where otto keeps that token. Default: `github-token` next to the
+    /// database, where the install script looks for it.
     #[arg(long, env = "OTTO_GITHUB_TOKEN_FILE", value_name = "PATH")]
     github_token_file: Option<PathBuf>,
 
@@ -169,11 +170,11 @@ async fn main() -> anyhow::Result<()> {
         }
         let path = args
             .github_token_file
-            .as_deref()
-            .context("set OTTO_GITHUB_TOKEN_FILE: the apps in OTTO_PRIVATE_APPS need a token")?;
+            .clone()
+            .unwrap_or_else(|| args.db.with_file_name("github-token"));
         releases = releases.with_private(
             private.iter().map(|a| a.to_string()).collect(),
-            otto::auth::GithubToken::from_file(path)?,
+            otto::token::TokenStore::open(&path),
         );
     }
     releases.spawn_poller(

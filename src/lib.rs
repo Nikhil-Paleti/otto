@@ -13,6 +13,7 @@ pub mod error;
 pub mod mcp;
 pub mod releases;
 pub mod same_site;
+pub mod token;
 pub mod web;
 
 #[cfg(test)]
