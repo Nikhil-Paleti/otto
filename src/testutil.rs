@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::routing::get;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -27,23 +27,40 @@ pub const PROXY_SECRET: &str = "0123456789abcdef0123456789abcdef";
 /// fake lists them as GitHub does, by tag name, so not newest first.
 type Repos = Arc<Mutex<HashMap<String, Option<Vec<String>>>>>;
 
+/// The private repositories, and the token that reads each.
+type Private = Arc<Mutex<HashMap<String, String>>>;
+
 /// GitHub's releases API for a few repositories, on a local port.
 #[derive(Clone)]
 pub struct FakeGithub {
     pub url: String,
     repos: Repos,
+    private: Private,
 }
 
 impl FakeGithub {
     pub async fn start() -> Self {
         let repos: Repos = Arc::default();
+        let private: Private = Arc::default();
         let router = Router::new()
             .route("/repos/{owner}/{repo}/releases", get(releases))
-            .with_state(repos.clone());
+            .with_state((repos.clone(), private.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
-        Self { url, repos }
+        Self {
+            url,
+            repos,
+            private,
+        }
+    }
+
+    /// Only `token` reads the repository from now on.
+    pub fn make_private(&self, repo: &str, token: &str) {
+        self.private
+            .lock()
+            .unwrap()
+            .insert(repo.into(), format!("Bearer {token}"));
     }
 
     /// The repository's releases, newest first, each with both files.
@@ -59,11 +76,26 @@ impl FakeGithub {
 }
 
 async fn releases(
-    State(repos): State<Repos>,
+    State((repos, private)): State<(Repos, Private)>,
+    headers: HeaderMap,
     UrlPath((owner, repo)): UrlPath<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> (StatusCode, axum::Json<Value>) {
     let app = repo.clone();
+    let needs = private
+        .lock()
+        .unwrap()
+        .get(&format!("{owner}/{repo}"))
+        .cloned();
+    let sent = headers.get("authorization").and_then(|v| v.to_str().ok());
+    let refused = match (needs.as_deref(), sent) {
+        (Some(_), None) => Some(StatusCode::NOT_FOUND),
+        (needs, sent) if needs != sent => Some(StatusCode::UNAUTHORIZED),
+        _ => None,
+    };
+    if let Some(status) = refused {
+        return (status, axum::Json(json!({"message": "no"})));
+    }
     let Some(Some(tags)) = repos
         .lock()
         .unwrap()

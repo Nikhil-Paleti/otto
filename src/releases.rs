@@ -4,11 +4,12 @@
 //! memory. GitHub's own list isn't newest first, so otto can't just take the
 //! first page.
 //!
-//! Only public repositories: otto sends no token. GitHub lets a server ask
+//! otto sends no token, except for the apps listed as private: it reads those
+//! with a read-only one. GitHub lets a server ask
 //! 60 times an hour without one. Each check asks once per 100 releases, so
 //! three apps with under 100 releases each, every ten minutes, is 18.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::apps::{App, Apps, asset_name, is_release_tag, site_asset_name};
+use crate::auth::GithubToken;
 
 /// GitHub's API, unless a test points otto elsewhere.
 pub const GITHUB_API: &str = "https://api.github.com";
@@ -63,6 +65,8 @@ pub struct Releases {
     http: reqwest::Client,
     api: Arc<str>,
     checks: Arc<RwLock<HashMap<String, Check>>>,
+    /// The apps whose repositories are private, and the token to read them.
+    private: Option<(Arc<HashSet<String>>, GithubToken)>,
 }
 
 impl Releases {
@@ -71,7 +75,19 @@ impl Releases {
             http,
             api: api.trim_end_matches('/').into(),
             checks: Arc::default(),
+            private: None,
         }
+    }
+
+    /// Reads these apps' releases with `token`, and no other app's.
+    pub fn with_private(mut self, apps: HashSet<String>, token: GithubToken) -> Self {
+        self.private = Some((Arc::new(apps), token));
+        self
+    }
+
+    fn token_for(&self, app: &str) -> Option<&GithubToken> {
+        let (apps, token) = self.private.as_ref()?;
+        apps.contains(app).then_some(token)
     }
 
     /// The last answer for `app`; empty before the first check.
@@ -86,7 +102,7 @@ impl Releases {
 
     /// Asks GitHub now and remembers the answer.
     pub async fn check(&self, app: &App) -> Check {
-        let result = fetch(&self.http, &self.api, app).await;
+        let result = fetch(&self.http, &self.api, app, self.token_for(&app.name)).await;
         let mut checks = self.checks.write().unwrap_or_else(|e| e.into_inner());
         let check = checks.entry(app.name.clone()).or_default();
         check.checked_at = Some(crate::now_ms());
@@ -140,10 +156,15 @@ struct GhAsset {
     name: String,
 }
 
-async fn fetch(http: &reqwest::Client, api: &str, app: &App) -> anyhow::Result<Vec<Release>> {
+async fn fetch(
+    http: &reqwest::Client,
+    api: &str,
+    app: &App,
+    token: Option<&GithubToken>,
+) -> anyhow::Result<Vec<Release>> {
     let mut all = Vec::new();
     for page in 1..=MAX_PAGES {
-        let batch = fetch_page(http, api, app, page).await?;
+        let batch = fetch_page(http, api, app, token, page).await?;
         let last = batch.len() < PER_PAGE;
         all.extend(batch);
         if last {
@@ -165,14 +186,18 @@ async fn fetch_page(
     http: &reqwest::Client,
     api: &str,
     app: &App,
+    token: Option<&GithubToken>,
     page: usize,
 ) -> anyhow::Result<Vec<GhRelease>> {
     let url = format!(
         "{api}/repos/{}/releases?per_page={PER_PAGE}&page={page}",
         app.repo
     );
-    let res = http
-        .get(&url)
+    let mut req = http.get(&url);
+    if let Some(token) = token {
+        req = req.header(reqwest::header::AUTHORIZATION, token.header());
+    }
+    let res = req
         .header("accept", "application/vnd.github+json")
         .header("x-github-api-version", "2022-11-28")
         .timeout(Duration::from_secs(20))
@@ -180,6 +205,12 @@ async fn fetch_page(
         .await
         .context("couldn't reach GitHub")?;
     let status = res.status();
+    if token.is_some() && status == reqwest::StatusCode::UNAUTHORIZED {
+        anyhow::bail!("GitHub turned otto's token away; it may have expired. Make a new one");
+    }
+    if token.is_some() && status == reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!("otto's GitHub token can't read {}", app.repo);
+    }
     if status == reqwest::StatusCode::NOT_FOUND {
         anyhow::bail!("GitHub has no public repository {}", app.repo);
     }
@@ -310,6 +341,49 @@ mod tests {
             ],
             "newest first, and a release with no date last"
         );
+    }
+
+    #[tokio::test]
+    async fn reads_a_private_app_with_the_token_and_no_other_app() {
+        const TOKEN: &str = "github_pat_0123456789";
+        let app = |name: &str| App {
+            name: name.into(),
+            repo: format!("Nikhil-Paleti/{name}"),
+        };
+        let gh = FakeGithub::start().await;
+        gh.set_releases("Nikhil-Paleti/website", &["main-aaaaaaa"]);
+        gh.set_releases("Nikhil-Paleti/slate", &["main-bbbbbbb"]);
+        gh.make_private("Nikhil-Paleti/website", TOKEN);
+
+        let none = Releases::new(reqwest::Client::new(), &gh.url);
+        let c = none.check(&app("website")).await;
+        assert!(c.error.unwrap().contains("no public repository"));
+
+        let with = |token: &str| {
+            Releases::new(reqwest::Client::new(), &gh.url).with_private(
+                HashSet::from(["website".to_owned()]),
+                GithubToken::new(token).unwrap(),
+            )
+        };
+        let good = with(TOKEN);
+        assert_eq!(good.check(&app("website")).await.releases.len(), 1);
+        // The fake refuses a token sent to a public repository.
+        assert_eq!(good.check(&app("slate")).await.releases.len(), 1);
+
+        let expired = with("github_pat_expired0000").check(&app("website")).await;
+        let error = expired.error.unwrap();
+        assert!(error.contains("may have expired"), "{error}");
+        assert!(!error.contains("github_pat"), "{error}");
+
+        for bad in [
+            "",
+            "short",
+            "github_pat_0123456789 x",
+            "github_pat_0123456789\nx",
+        ] {
+            assert!(GithubToken::new(bad).is_err(), "{bad:?}");
+        }
+        assert!(!format!("{:?}", good.token_for("website").unwrap().header()).contains(TOKEN));
     }
 
     #[tokio::test]
