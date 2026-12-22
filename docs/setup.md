@@ -165,45 +165,32 @@ its page.
 ## 10. A static site
 
 `website` in the install script's table is nikhilpaleti.com: plain files
-that Caddy serves from `/var/www/nikhilpaleti.com`. Its repository is
-private, so otto needs a token to read its releases. Do these in order.
+that Caddy serves from `/var/www/nikhilpaleti.com`, from a private
+repository. Do these in order, once.
 
 1. **Update otto.** Deploy the newest otto from its own page. Then install
    the script by hand from a checkout at that release, since otto can't
-   change it, and `jq`, which it uses to read private releases:
+   change it, and `jq`, which it uses to read GitHub's answers:
 
    ```sh
    sudo install -o root -g root -m 755 deploy/otto-install /usr/local/sbin/otto-install
    sudo apt install jq
    ```
 
-2. **Make the token.** On GitHub: Settings, Developer settings, Personal
-   access tokens, Fine-grained tokens, Generate new token.
-
-   - Repository access: Only select repositories, `nikhil-paleti.github.io`
-   - Permissions, Repository permissions: Contents, Read-only. GitHub adds
-     Metadata by itself. Nothing else.
-
-   Put it in a file only root can read. Paste it, press Enter, then Ctrl-D:
-
-   ```sh
-   sudo sh -c 'umask 077; cat > /etc/otto/github-token'
-   sudo stat -c '%U %a' /etc/otto/github-token    # root 600
-   ```
-
-   It can read everything in that one repository, its history too, and
-   change nothing. When it expires, otto's page says so: make a new one, put
-   it in the same file and restart otto.
-
-3. **Check the homepage from the server.** After each deploy the script asks
-   Caddy, on the server itself, for the homepage. See that it can:
+2. **Check what it needs.** The script asks Caddy, on the server itself, for
+   the homepage after each deploy, and builds in Docker:
 
    ```sh
    curl -sS -o /dev/null -w '%{http_code}\n' \
      --resolve nikhilpaleti.com:443:127.0.0.1 https://nikhilpaleti.com/    # 200
+   sudo docker info --format '{{.ServerVersion}}'    # a version, no error
+   sudo iptables -S DOCKER-USER                      # a rule or two, no error
+   id otto                                           # docker must not be in its groups
    ```
 
-4. **Turn the live folder into a symlink.** Today's files move into the
+   Without Docker everything here works except Build and deploy.
+
+3. **Turn the live folder into a symlink.** Today's files move into the
    releases folder and stay there as `by-hand`. Run the last two together:
    the site is missing for the moment between them.
 
@@ -213,22 +200,21 @@ private, so otto needs a token to read its releases. Do these in order.
      sudo ln -s /var/www/nikhilpaleti.com.releases/by-hand /var/www/nikhilpaleti.com
    ```
 
-   Run step 3's check again. Caddy's config doesn't change. To undo it:
+   Run step 2's `curl` again. Caddy's config doesn't change. To undo it:
 
    ```sh
    sudo rm /var/www/nikhilpaleti.com &&
      sudo mv /var/www/nikhilpaleti.com.releases/by-hand /var/www/nikhilpaleti.com
    ```
 
-5. **List it on otto's page.** In `sudo systemctl edit otto`, add `website`
-   to the end of `OTTO_APPS` and these three lines:
+4. **List it on otto's page.** In `sudo systemctl edit otto`, add `website`
+   to the end of `OTTO_APPS` and these two lines:
 
    ```ini
    [Service]
    Environment=OTTO_APPS=slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite,otto=Nikhil-Paleti/otto,website=Nikhil-Paleti/nikhil-paleti.github.io
    Environment=OTTO_PRIVATE_APPS=website
-   LoadCredential=github-token:/etc/otto/github-token
-   Environment=OTTO_GITHUB_TOKEN_FILE=%d/github-token
+   Environment=OTTO_BUILD_APPS=website
    ```
 
    ```sh
@@ -236,7 +222,19 @@ private, so otto needs a token to read its releases. Do these in order.
    curl -s http://127.0.0.1:8003/healthz    # {"ok":true}
    ```
 
-6. **Deploy it** from otto's page. The site stays up while it switches.
+5. **Give otto a GitHub token**, on its page. The link there opens GitHub's
+   form filled in; pick only `nikhil-paleti.github.io` under Repository
+   access, and leave Contents on Read-only. otto checks it, keeps it in
+   `/var/lib/otto/github-token` and never shows it again. It can read
+   everything in that one repository, its history too, and change nothing.
+   When it expires, the site's card says so: press Replace.
+
+6. **Deploy it**, one of two ways:
+
+   - **Build and deploy** on otto's page: the server builds main's newest
+     commit. The first time it also downloads Node's image.
+   - `scripts/release.sh` in the site's repository, on your computer, then
+     Check GitHub and Deploy on otto's page.
 
 7. **Close the old way in.** Stop copying files into
    `/var/www/nikhilpaleti.com`: with the symlink, a copy would land inside a
@@ -245,6 +243,24 @@ private, so otto needs a token to read its releases. Do these in order.
 
 The newest 5 old folders are kept in `/var/www/nikhilpaleti.com.releases`.
 otto never deletes `by-hand`; do that yourself once a few deploys went well.
+
+### What a build on the server can reach
+
+npm packages are other people's code, so the build is closed off:
+
+- It runs in a container as a user with no rights, with a 2 GB disk of its
+  own, 1 GB of memory, one processor and 4 minutes per step, and is removed
+  afterwards. It never sees the token, otto's files or the live site.
+- Packages are downloaded with the network on but none of their code
+  running. Then the network goes, and their code runs to build the site.
+- While the network is on, the container reaches the internet, but not the
+  server itself, other containers, private networks or the tailnet.
+- What it hands back is checked like a download: files and folders only, and
+  nothing that leaves its folder.
+
+What stays open: the container shares the server's kernel, as every
+container does, and a bad package could still change the pages it builds.
+The second is just as true of a build on your computer.
 
 ## Agents (MCP)
 
