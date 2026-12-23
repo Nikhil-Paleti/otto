@@ -15,15 +15,18 @@ use std::time::Duration;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::apps::{App, Apps, asset_name, is_release_tag, site_asset_name};
+use crate::settings::{MOST_BUILDS, Settings, SettingsStore};
 use crate::token::{GithubToken, TokenStore};
 
 /// GitHub's API, unless a test points otto elsewhere.
 pub const GITHUB_API: &str = "https://api.github.com";
 
-/// How many releases otto keeps per app: enough to roll back a few.
-const KEEP: usize = 20;
+/// How many releases otto keeps per app: the most the owner can have listed.
+const KEEP: usize = MOST_BUILDS as usize;
 
 /// Releases per page, the most GitHub gives.
 const PER_PAGE: usize = 100;
@@ -178,19 +181,33 @@ impl Releases {
         check.clone()
     }
 
-    /// Checks every app now, then again every `every`, for as long as otto runs.
-    pub fn spawn_poller(&self, apps: Apps, every: Duration) {
+    /// Checks every app now, then again as often as the settings say, for as
+    /// long as otto runs. A new setting counts from the last check.
+    pub fn spawn_poller(&self, apps: Apps, settings: SettingsStore) {
         let this = self.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(every);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut changes = settings.watch();
             loop {
-                tick.tick().await;
+                let last = Instant::now();
                 for app in &apps.0 {
                     this.check(app).await;
                 }
+                next_check(last, &mut changes).await;
             }
         });
+    }
+}
+
+/// Waits until it's time to check again after `last`, as the settings say
+/// by then.
+async fn next_check(last: Instant, settings: &mut watch::Receiver<Settings>) {
+    loop {
+        let every = Duration::from_secs(settings.borrow_and_update().check_minutes * 60);
+        tokio::select! {
+            () = tokio::time::sleep_until(last + every) => return,
+            // Never an error: the poller holds the settings too.
+            _ = settings.changed() => {}
+        }
     }
 }
 
@@ -333,6 +350,8 @@ fn installable(app: &str, all: Vec<GhRelease>) -> Vec<Release> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Db;
+    use crate::settings::Change;
     use crate::testutil::FakeGithub;
 
     fn gh(json: serde_json::Value) -> Vec<GhRelease> {
@@ -444,6 +463,28 @@ mod tests {
         assert_eq!(releases.check(&app("website")).await.releases.len(), 1);
         // The fake refuses a token sent to a public repository.
         assert_eq!(releases.check(&app("slate")).await.releases.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_shorter_time_between_checks_counts_from_the_last_one() {
+        let start = Settings {
+            check_minutes: 60,
+            ..Default::default()
+        };
+        let settings = SettingsStore::open(Db::open_in_memory().unwrap(), start)
+            .await
+            .unwrap();
+        let ten_minutes_ago = Instant::now() - Duration::from_secs(600);
+        let soon = async || {
+            let mut changes = settings.watch();
+            let next = next_check(ten_minutes_ago, &mut changes);
+            tokio::time::timeout(Duration::from_millis(100), next).await
+        };
+        assert!(soon().await.is_err(), "not for 50 minutes");
+        let change = Change::from_json(serde_json::json!({"check_minutes": 5}));
+        let (waited, changed) = tokio::join!(soon(), settings.change(change));
+        changed.unwrap();
+        assert!(waited.is_ok(), "due since it became 5");
     }
 
     #[tokio::test]

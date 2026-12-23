@@ -93,21 +93,27 @@ pub struct Deployer {
     state_dir: Arc<PathBuf>,
     /// The deploy running now, if any.
     busy: Arc<Mutex<Option<i64>>>,
-    /// How long after a deploy starts otto stops waiting for its result.
-    timeout: Duration,
+    /// How long after a deploy starts otto stops waiting for its result,
+    /// asked again while it waits.
+    wait: Arc<dyn Fn() -> Duration + Send + Sync>,
     /// How often otto looks at a running install's folder.
     poll: Duration,
 }
 
 impl Deployer {
-    pub fn new(db: Db, command: Vec<String>, state_dir: PathBuf, timeout: Duration) -> Self {
+    pub fn new(
+        db: Db,
+        command: Vec<String>,
+        state_dir: PathBuf,
+        wait: impl Fn() -> Duration + Send + Sync + 'static,
+    ) -> Self {
         assert!(!command.is_empty(), "the install command is empty");
         Self {
             db,
             command: Arc::new(command),
             state_dir: Arc::new(state_dir),
             busy: Arc::default(),
-            timeout,
+            wait: Arc::new(wait),
             poll: Duration::from_millis(500),
         }
     }
@@ -349,7 +355,6 @@ impl Deployer {
         let dir = self.run_dir(run);
         let seen = self.last_seq(id).await;
         let mut log = LogReader::default();
-        let deadline = started_at.saturating_add(self.timeout.as_millis() as i64);
         loop {
             // The result is written after the log is complete, so look for
             // it first: if it's there, the log read next is whole.
@@ -387,10 +392,11 @@ impl Deployer {
                     }
                 };
             }
-            if now_ms() >= deadline {
+            let wait = (self.wait)();
+            if now_ms() >= started_at.saturating_add(wait.as_millis() as i64) {
                 let mut line = format!(
                     "otto stopped waiting for the install after {} minutes; check {app} on the server",
-                    self.timeout.as_secs() / 60
+                    wait.as_secs() / 60
                 );
                 if let Some(why) = &trouble {
                     line.push_str(&format!(" (otto couldn't read its log: {why})"));
@@ -651,7 +657,7 @@ mod tests {
             Db::open_in_memory().unwrap(),
             vec![script.display().to_string()],
             state.to_owned(),
-            Duration::from_secs(10),
+            || Duration::from_secs(10),
         )
         .poll_every(Duration::from_millis(10))
     }
@@ -821,11 +827,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = fake_install(dir.path(), dir.path(), "echo starting; sleep 30");
         let mut d = deployer(&script, dir.path());
-        d.timeout = Duration::from_millis(300);
+        let wait = Arc::new(Mutex::new(Duration::from_secs(60)));
+        let now = wait.clone();
+        d.wait = Arc::new(move || *now.lock().unwrap());
         let id = d
             .start("slate", "main-90aac0b", Kind::Deploy, "n")
             .await
             .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(d.running(), Some(id));
+        // A new setting counts for a deploy that's already running.
+        *wait.lock().unwrap() = Duration::from_millis(300);
         let (deploy, lines) = wait_for_end(&d, id).await;
         assert_eq!(deploy.status, "failed");
         assert_eq!(lines[0].text, "starting");

@@ -272,12 +272,9 @@ impl TestApp {
                 .parse()
                 .unwrap(),
             releases,
-            deployer: Deployer::new(
-                db,
-                vec![script.display().to_string()],
-                state_dir,
-                Duration::from_secs(10),
-            )
+            deployer: Deployer::new(db, vec![script.display().to_string()], state_dir, || {
+                Duration::from_secs(10)
+            })
             .poll_every(Duration::from_millis(10)),
             settings,
             builds: Arc::new(if private_kite {
