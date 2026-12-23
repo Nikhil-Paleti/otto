@@ -1,8 +1,9 @@
 <script lang="ts">
   // The app window's left side, laid out as slate's is: the one button for
-  // the whole app, the pages, and at the bottom what otto is doing.
-  import { Button, Icon, NavItem, NavSection, Sidebar, StatusDot, formatRelative } from 'mica';
+  // the whole app, the pages, each app, and at the bottom what otto is doing.
+  import { AppMark, Button, Icon, NavItem, NavSection, Sidebar, StatusDot, formatRelative } from 'mica';
   import type { Otto } from '../lib/otto.svelte';
+  import { newerBuilds, standing } from '../lib/status';
 
   let { otto }: { otto: Otto } = $props();
   const at = $derived(otto.router.route);
@@ -24,6 +25,22 @@
       {#snippet icon(active)}<Icon name="clock" size="xl" filled={active} />{/snippet}
     </NavItem>
   </NavSection>
+
+  {#if otto.apps}
+    <NavSection title="Apps">
+      {#each otto.apps as app (app.name)}
+        {@const { label, color } = standing(app)}
+        <NavItem label={app.name} href="/apps/{app.name}" active={at.page === 'app' && at.app === app.name} count={newerBuilds(app)}>
+          {#snippet icon()}<AppMark name={app.name} size={24} decorative />{/snippet}
+          {#snippet end()}
+            {#if label === 'Deploying'}<StatusDot state="busy" {label} hideLabel />
+            {:else if color === 'warn'}<StatusDot state="warn" {label} hideLabel />
+            {:else if color === 'danger'}<StatusDot state="error" {label} hideLabel />{/if}
+          {/snippet}
+        </NavItem>
+      {/each}
+    </NavSection>
+  {/if}
 
   {#snippet footer()}
     <div class="foot">

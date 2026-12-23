@@ -55,17 +55,52 @@ function builtNewer(app: AppView): boolean {
   );
 }
 
-/** Where an app stands, for its badge. */
-export function standing(app: AppView): { label: string; color: string } {
-  if (app.last_deploy?.status === 'running') return { label: 'Deploying', color: 'info' };
-  if (!app.latest)
-    return app.built_at
-      ? { label: 'Built on the server', color: 'ok' }
-      : { label: 'No releases yet', color: 'gray' };
-  if (!app.current) return { label: 'Running version not known yet', color: 'gray' };
-  if (builtNewer(app)) return { label: 'Built on the server', color: 'ok' };
-  if (app.current === app.latest.tag) return { label: 'Up to date', color: 'ok' };
-  return { label: 'Update ready', color: 'info' };
+/** The groups Overview puts apps in, in order. */
+export type Group = 'now' | 'look' | 'ready' | 'ok';
+
+export interface Standing {
+  label: string;
+  /** Its badge's color. */
+  color: 'info' | 'warn' | 'danger' | 'ok' | 'gray';
+  group: Group;
+}
+
+/**
+ * The app's last deploy went wrong, and nothing has changed since: no newer
+ * release is out. One that left the app broken counts until the next deploy.
+ */
+export function wentWrong(app: AppView): Deploy | null {
+  const d = app.last_deploy;
+  if (!d || d.status === 'ok' || d.status === 'running') return null;
+  if (d.status === 'broken') return d;
+  const newer =
+    app.latest?.tag !== d.release &&
+    !!app.latest?.published_at &&
+    Date.parse(app.latest.published_at) > d.started_at;
+  // A rollback that didn't work leaves the app on the build it had.
+  const settled = d.kind === 'rollback' && (d.status === 'rolled_back' || d.status === 'refused');
+  return newer || settled ? null : d;
+}
+
+/** Where an app stands: its badge, and its group on Overview. */
+export function standing(app: AppView): Standing {
+  if (app.last_deploy?.status === 'running') return { label: 'Deploying', color: 'info', group: 'now' };
+  if (app.private && !app.token_saved) return { label: 'Needs a token', color: 'warn', group: 'look' };
+  const wrong = wentWrong(app);
+  if (wrong) {
+    const { short, badge } = STATUS[wrong.status];
+    return { label: short, color: badge, group: 'look' };
+  }
+  if (app.check_error) return { label: "Can't check GitHub", color: 'warn', group: 'look' };
+  if (!app.latest) {
+    if (app.built_at) return { label: 'Built on the server', color: 'ok', group: 'ok' };
+    if (app.can_build && !app.current) return { label: 'Not built yet', color: 'gray', group: 'ready' };
+    return { label: 'No releases yet', color: 'gray', group: 'look' };
+  }
+  if (!app.current) return { label: 'Not known yet', color: 'gray', group: 'ready' };
+  if (builtNewer(app)) return { label: 'Built on the server', color: 'ok', group: 'ok' };
+  if (app.current === app.latest.tag) return { label: 'Up to date', color: 'ok', group: 'ok' };
+  return { label: 'Update ready', color: 'info', group: 'ready' };
 }
 
 /**
@@ -78,6 +113,22 @@ export function rollbackTarget(app: AppView): Release | null {
   if (at < 0) return (app.built_at && app.releases.find((r) => isOlder(r, app.built_at!))) || null;
   return app.releases[at + 1] ?? null;
 }
+
+/** Whether a release is older than what runs, so putting it live is a rollback. */
+export function isBefore(app: AppView, release: Release): boolean {
+  if (!app.current) return false;
+  const [at, now] = [release.tag, app.current].map((tag) => app.releases.findIndex((r) => r.tag === tag));
+  if (now! >= 0) return at! > now!;
+  return !!app.built_at && isOlder(release, app.built_at);
+}
+
+/** How many builds are newer than what runs. */
+export function newerBuilds(app: AppView): number {
+  return standing(app).label === 'Update ready' ? app.releases.filter((r) => r.tag !== app.current && !isBefore(app, r)).length : 0;
+}
+
+/** What a deploy did, before its release: "slate **back to** main-90aac0b". */
+export const VERB: Record<DeployKind, string> = { deploy: 'to', rollback: 'back to', build: 'built here, to' };
 
 /** What a deploy of this release does, for the question before it starts. */
 export function whatHappens(app: AppView, release: Release): string {
@@ -95,17 +146,6 @@ export function whatBuildingDoes(app: AppView): string {
 export function canDeployLatest(app: AppView): boolean {
   return !!app.latest && app.current !== app.latest.tag && !builtNewer(app);
 }
-
-/** Whether a release is older than what runs, so putting it live is a rollback. */
-export function isBefore(app: AppView, release: Release): boolean {
-  if (!app.current) return false;
-  const [at, now] = [release.tag, app.current].map((tag) => app.releases.findIndex((r) => r.tag === tag));
-  if (now! >= 0) return at! > now!;
-  return !!app.built_at && isOlder(release, app.built_at);
-}
-
-/** What a deploy did, before its release: "slate **back to** main-90aac0b". */
-export const VERB: Record<DeployKind, string> = { deploy: 'to', rollback: 'back to', build: 'built here, to' };
 
 /** What a deploy that didn't work means, for the top of its page. */
 export function whatWentWrong(d: Deploy): { title: string; text: string } | null {
