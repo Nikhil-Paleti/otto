@@ -1,46 +1,48 @@
 <script lang="ts">
-  // Every deploy and rollback, newest first.
-  import { Badge, EmptyState, ListGroup, ListRow, RelativeTime } from 'mica';
-  import { shortTag, STATUS } from '../lib/status';
-  import type { Deploy } from '../lib/types';
+  // The deploys of one app or all of them, newest first, with a way to the
+  // older ones.
+  import { Button, EmptyState, ListGroup, SkeletonRows } from 'mica';
+  import type { DeployList } from '../lib/deploy-list.svelte';
+  import type { Otto } from '../lib/otto.svelte';
+  import { byDay } from '../lib/when';
+  import DeployRow from './DeployRow.svelte';
 
   interface Props {
-    deploys: Deploy[];
+    otto: Otto;
+    history: DeployList;
+    /** Under the day each one happened. */
+    days?: boolean;
   }
 
-  let { deploys }: Props = $props();
+  let { otto, history, days = false }: Props = $props();
+  /** Says which app each one was, unless they're all one app's. */
+  const named = $derived(!history.app);
 </script>
 
-{#if deploys.length}
-  <ListGroup title="History" count={deploys.length}>
-    {#each deploys as d (d.id)}
-      <ListRow href="/deploys/{d.id}">
-        <span class="what">
-          <strong>{d.app}</strong>
-          {d.kind === 'rollback' ? 'rolled back to' : d.kind === 'build' ? 'built here, to' : 'to'}
-          <span class="mono">{shortTag(d.release)}</span>
-        </span>
-        {#snippet description()}
-          {d.by_user}, <RelativeTime value={d.started_at} />
-        {/snippet}
-        {#snippet end()}
-          <Badge color={STATUS[d.status].badge}>{STATUS[d.status].short}</Badge>
-        {/snippet}
-      </ListRow>
+{#if history.list === null}
+  <SkeletonRows count={6} description label="Loading deploys" />
+{:else if history.list.length}
+  {#if days}
+    {#each byDay(history.list, (d) => d.started_at, otto.now) as { day, list } (day)}
+      <ListGroup title={day} collapsible={false}>
+        {#each list as deploy (deploy.id)}<DeployRow {otto} {deploy} {named} />{/each}
+      </ListGroup>
     {/each}
-  </ListGroup>
+  {:else}
+    <ul>
+      {#each history.list as deploy (deploy.id)}<DeployRow {otto} {deploy} {named} day />{/each}
+    </ul>
+  {/if}
+  {#if history.more}
+    <div class="more"><Button variant="ghost" loading={history.loading} onclick={() => history.older()}>Show older deploys</Button></div>
+  {/if}
 {:else}
   <EmptyState title="No deploys yet" description="Each deploy and rollback shows up here with its log." />
 {/if}
 
 <style>
-  .mono {
-    font-family: var(--mica-font-mono);
-    letter-spacing: 0;
-  }
-  .what {
-    display: inline-flex;
-    flex-wrap: wrap;
-    gap: 0.35em;
+  .more {
+    display: flex;
+    justify-content: center;
   }
 </style>

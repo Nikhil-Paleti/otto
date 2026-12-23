@@ -5,6 +5,7 @@
   import { MediaQuery } from 'svelte/reactivity';
   import Asks from './components/Asks.svelte';
   import DeployPage from './components/DeployPage.svelte';
+  import DeploysPage from './components/DeploysPage.svelte';
   import OverviewPage from './components/OverviewPage.svelte';
   import Phone from './components/Phone.svelte';
   import Sidebar from './components/Sidebar.svelte';
@@ -44,6 +45,8 @@
     </EmptyState>
   {:else if otto.apps === null}
     <div class="loading"><SkeletonRows count={6} leading="icon" description label="Loading apps" /></div>
+  {:else if route.page === 'deploys'}
+    <DeploysPage {otto} app={route.app} phone={phone.current} />
   {:else if route.page === 'deploy'}
     {#key route.id}<DeployPage {otto} id={route.id} />{/key}
   {:else}

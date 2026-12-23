@@ -1,6 +1,6 @@
 // Words and colours for what otto shows about an app and its deploys.
 import type { DotState } from 'mica';
-import type { AppView, Deploy, DeployStatus, Release } from './types';
+import type { AppView, Deploy, DeployKind, DeployStatus, Release } from './types';
 
 /** `short` is for a history row, where the app's name needs the room on a phone. */
 export const STATUS: Record<
@@ -103,6 +103,9 @@ export function isBefore(app: AppView, release: Release): boolean {
   if (now! >= 0) return at! > now!;
   return !!app.built_at && isOlder(release, app.built_at);
 }
+
+/** What a deploy did, before its release: "slate **back to** main-90aac0b". */
+export const VERB: Record<DeployKind, string> = { deploy: 'to', rollback: 'back to', build: 'built here, to' };
 
 /** What a deploy that didn't work means, for the top of its page. */
 export function whatWentWrong(d: Deploy): { title: string; text: string } | null {
