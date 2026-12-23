@@ -477,14 +477,25 @@ impl Deployer {
 
     /// The newest deploys, of one app or all.
     pub async fn history(&self, app: Option<String>, limit: i64) -> anyhow::Result<Vec<Deploy>> {
+        self.history_before(app, None, limit).await
+    }
+
+    /// The newest deploys from before the one with id `before`.
+    pub async fn history_before(
+        &self,
+        app: Option<String>,
+        before: Option<i64>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<Deploy>> {
         self.db
             .call(move |c| {
                 let mut stmt = c.prepare(&format!(
-                    "SELECT {COLUMNS} FROM deploys WHERE ?1 IS NULL OR app = ?1 \
-                     ORDER BY id DESC LIMIT ?2"
+                    "SELECT {COLUMNS} FROM deploys \
+                     WHERE (?1 IS NULL OR app = ?1) AND (?2 IS NULL OR id < ?2) \
+                     ORDER BY id DESC LIMIT ?3"
                 ))?;
                 let rows = stmt
-                    .query_map(params![app, limit], deploy_from_row)?
+                    .query_map(params![app, before, limit], deploy_from_row)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             })
