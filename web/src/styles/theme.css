@@ -1,0 +1,15 @@
+/*
+ * otto's look comes from mica, the shared styles for all my apps
+ * (github:Nikhil-Paleti/mica): colours, type, radii, spacing, motion and
+ * light/dark all live there. This file holds only the few sizes that belong
+ * to otto's own layout, the same as slate's.
+ */
+
+@import 'mica/tokens.css';
+
+:root,
+[data-theme] {
+  /* A row in the sidebar, and a heading over a group of them. */
+  --mica-nav-item-height: 48px;
+  --mica-nav-caption-height: 36px;
+}

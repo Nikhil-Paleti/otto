@@ -1,0 +1,53 @@
+/*
+ * Page basics on top of mica's base (fonts, body text, headings, focus) and
+ * the few shared pieces every page uses.
+ */
+
+@import 'mica/base.css';
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  background: var(--mica-frame);
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+
+.mono {
+  font-family: var(--mica-font-mono);
+  letter-spacing: 0;
+}
+
+/* A page: it scrolls as one under its header. */
+.otto-page {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow-y: auto;
+  padding-bottom: var(--page-end, 0);
+}
+
+.otto-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mica-space-4);
+  padding: var(--mica-space-3) var(--mica-space-4) var(--mica-space-6);
+}
+
+.otto-body ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+/* A row whose words matter in full: they wrap where they don't fit. */
+.wraps .mica-row-open-text,
+.wraps .mica-list-row-description {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
