@@ -63,3 +63,12 @@ export interface AppView {
 export interface Config {
   sign_out_url: string | null;
 }
+
+/** What he sets in Settings (src/settings.rs). */
+export interface Settings {
+  check_minutes: number;
+  deploy_wait_minutes: number;
+  builds_listed: number;
+  ask_before_deploy: boolean;
+  theme_color: string;
+}

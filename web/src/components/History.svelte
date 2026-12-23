@@ -6,17 +6,15 @@
 
   interface Props {
     deploys: Deploy[];
-    selected: number | null;
-    onopen: (id: number) => void;
   }
 
-  let { deploys, selected, onopen }: Props = $props();
+  let { deploys }: Props = $props();
 </script>
 
 {#if deploys.length}
   <ListGroup title="History" count={deploys.length}>
     {#each deploys as d (d.id)}
-      <ListRow current={d.id === selected} onclick={() => onopen(d.id)}>
+      <ListRow href="/deploys/{d.id}">
         <span class="what">
           <strong>{d.app}</strong>
           {d.kind === 'rollback' ? 'rolled back to' : d.kind === 'build' ? 'built here, to' : 'to'}

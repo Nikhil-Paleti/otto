@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { canDeployLatest, rollbackTarget, shortTag, standing, whatHappens } from './status';
-import type { AppView, Release } from './types';
+import { canDeployLatest, isBefore, rollbackTarget, shortTag, standing, whatHappens, whatWentWrong } from './status';
+import type { AppView, Deploy, DeployKind, DeployStatus, Release } from './types';
 
 const rel = (tag: string): Release => ({ tag, title: tag, published_at: null, url: '', site: false });
 
@@ -21,6 +21,19 @@ function app(current: string | null, tags: string[]): AppView {
     built_at: null,
   };
 }
+
+const deploy = (status: DeployStatus, release: string, kind: DeployKind = 'deploy'): Deploy => ({
+  id: 1,
+  app: 'slate',
+  release,
+  previous: 'main-aaaaaaa',
+  kind,
+  by_user: 'Nikhil',
+  started_at: Date.parse('2026-12-22T06:00:00Z'),
+  finished_at: Date.parse('2026-12-22T06:00:11Z'),
+  status,
+  exit_code: 0,
+});
 
 describe('status', () => {
   it('shortens long hashes', () => {
@@ -74,5 +87,18 @@ describe('status', () => {
     expect(canDeployLatest(app('main-bbbbbbb', ['main-bbbbbbb']))).toBe(false);
     expect(canDeployLatest(app(null, ['main-bbbbbbb']))).toBe(true);
     expect(canDeployLatest(app(null, []))).toBe(false);
+  });
+
+  it('tells a rollback from a deploy', () => {
+    const a = app('main-bbbbbbb', ['main-ddddddd', 'main-ccccccc', 'main-bbbbbbb', 'main-aaaaaaa']);
+    expect(a.releases.map((r) => isBefore(a, r))).toEqual([false, false, false, true]);
+    expect(isBefore({ ...a, current: null }, a.releases[3]!)).toBe(false);
+    expect(isBefore({ ...a, current: 'main-zzzzzzz' }, a.releases[3]!)).toBe(false);
+  });
+
+  it('says what a deploy that went wrong means', () => {
+    expect(whatWentWrong(deploy('ok', 'main-bbbbbbb'))).toBeNull();
+    expect(whatWentWrong(deploy('rolled_back', 'main-bbbbbbb'))?.title).toBe('slate is running main-aaaaaaa again');
+    expect(whatWentWrong(deploy('refused', 'main-bbbbbbb'))?.title).toBe('Nothing changed');
   });
 });
