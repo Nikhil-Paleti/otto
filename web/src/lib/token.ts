@@ -1,15 +1,15 @@
-import type { TokenStatus } from './types';
+import type { AppView } from './types';
 
 /**
  * GitHub's page for a new fine-grained token, filled in as far as GitHub
  * lets a link: a name, the owner, a year, and Contents read-only. Which
  * repositories it reads has to be picked there.
  */
-export function newTokenUrl(apps: TokenStatus['apps']): string {
+export function newTokenUrl(app: Pick<AppView, 'name' | 'repo'>): string {
   const q = new URLSearchParams({
-    name: 'otto',
-    description: 'otto reads releases with this',
-    target_name: apps[0]?.repo.split('/')[0] ?? '',
+    name: `otto ${app.name}`,
+    description: `otto reads ${app.name} with this`,
+    target_name: app.repo.split('/')[0] ?? '',
     expires_in: '365',
     contents: 'read',
   });

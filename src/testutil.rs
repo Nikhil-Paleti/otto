@@ -19,7 +19,7 @@ use crate::db::Db;
 use crate::deploy::{Deploy, Deployer, Line};
 use crate::releases::Releases;
 use crate::settings::{Settings, SettingsStore};
-use crate::token::TokenStore;
+use crate::token::Tokens;
 use crate::{AppState, app};
 
 pub const OWNER: &str = "Nikhil";
@@ -258,10 +258,9 @@ impl TestApp {
         let github = FakeGithub::start().await;
         let mut releases = Releases::new(reqwest::Client::new(), &github.url);
         if private_kite {
-            releases = releases.with_private(
-                ["kite".to_owned()].into(),
-                TokenStore::open(&dir.path().join("github-token")),
-            );
+            let private = ["kite".to_owned()].into();
+            let path = dir.path().join("github-token");
+            releases = releases.with_tokens(Tokens::open(&path, private));
         }
         let db = Db::open_in_memory().unwrap();
         let settings = SettingsStore::open(db.clone(), Settings::default())

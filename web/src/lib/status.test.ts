@@ -15,6 +15,8 @@ function app(current: string | null, tags: string[]): AppView {
     checked_at: null,
     check_error: null,
     last_deploy: null,
+    private: false,
+    token_saved: false,
     can_build: false,
     built_at: null,
   };

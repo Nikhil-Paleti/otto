@@ -4,15 +4,15 @@
 //! - `POST /api/apps/{app}/refresh`: ask GitHub again now.
 //! - `POST /api/apps/{app}/deploy` with `{"release": "main-90aac0b"}`: start a deploy.
 //! - `POST /api/apps/{app}/build`: build main's newest commit here, then deploy it.
-//! - `GET /api/github-token`: whether otto has a token, and for which apps.
-//! - `PUT /api/github-token` with `{"token": "github_pat_..."}`: check and keep it.
-//! - `DELETE /api/github-token`: forget it.
+//! - `PUT /api/apps/{app}/github-token` with `{"token": "github_pat_..."}`: check
+//!   a private app's token and keep it.
+//! - `DELETE /api/apps/{app}/github-token`: forget it.
 //! - `GET /api/deploys?app=slate&limit=50`: the history, newest first.
 //! - `GET /api/deploys/{id}?after=12`: one deploy and its log lines after line 12.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +22,7 @@ use crate::auth::Caller;
 use crate::deploy::{Deploy, Kind, Line};
 use crate::error::{ApiError, ApiResult};
 use crate::releases::Release;
-use crate::token::{GithubToken, TokenStore};
+use crate::token::{GithubToken, Tokens};
 
 /// GitHub is asked at most this often per app from the Refresh button.
 const REFRESH_EVERY_MS: i64 = 15_000;
@@ -35,8 +35,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/apps/{app}/deploy", post(deploy))
         .route("/api/apps/{app}/build", post(build))
         .route(
-            "/api/github-token",
-            get(token_status).put(save_token).delete(remove_token),
+            "/api/apps/{app}/github-token",
+            put(save_token).delete(remove_token),
         )
         .route("/api/deploys", get(history))
         .route("/api/deploys/{id}", get(one_deploy))
@@ -60,6 +60,10 @@ pub struct AppView {
     releases: Vec<Release>,
     checked_at: Option<i64>,
     check_error: Option<String>,
+    /// Its repository is private, so otto reads it with a token of its own.
+    private: bool,
+    /// Whether otto has that token. Never the token, or any part of it.
+    token_saved: bool,
     /// Whether the server can build this app itself.
     can_build: bool,
     /// When the server built what runs now, if it did; `null` when that
@@ -98,6 +102,11 @@ pub(crate) async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
         releases: check.releases,
         checked_at: check.checked_at,
         check_error: check.error,
+        private: state.releases.is_private(&app.name),
+        token_saved: state
+            .releases
+            .tokens()
+            .is_some_and(|t| t.get(&app.name).is_some()),
         can_build: state.builds.contains(&app.name),
         built_at,
         last_deploy,
@@ -236,37 +245,18 @@ async fn build(
     Ok((StatusCode::ACCEPTED, Json(Started { id, kind })))
 }
 
-/// Whether otto has a token. Never the token, or any part of it.
-#[derive(Serialize)]
-struct TokenStatus {
-    set: bool,
-    /// The apps it's for: `name` and `repo`. Empty when every app is public.
-    apps: Vec<App>,
-}
-
-fn status(state: &AppState) -> TokenStatus {
-    TokenStatus {
-        set: state
-            .releases
-            .token_store()
-            .is_some_and(|s| s.get().is_some()),
-        apps: private_apps(state),
+/// A private app and where its token is kept.
+fn private_app<'a>(state: &'a AppState, name: &str) -> ApiResult<(&'a App, &'a Tokens)> {
+    let app = state
+        .apps
+        .get(name)
+        .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?;
+    match state.releases.tokens() {
+        Some(tokens) if tokens.is_private(name) => Ok((app, tokens)),
+        _ => Err(ApiError::BadRequest(format!(
+            "{name}'s repository is public; otto needs no token for it"
+        ))),
     }
-}
-
-fn private_apps(state: &AppState) -> Vec<App> {
-    let private = |a: &&App| state.releases.is_private(&a.name);
-    state.apps.0.iter().filter(private).cloned().collect()
-}
-
-fn token_store(state: &AppState) -> ApiResult<&TokenStore> {
-    state.releases.token_store().ok_or_else(|| {
-        ApiError::BadRequest("every app's repository is public; otto needs no token".into())
-    })
-}
-
-async fn token_status(_: Caller, State(state): State<AppState>) -> Json<TokenStatus> {
-    Json(status(&state))
 }
 
 /// No `Debug`: this holds the token.
@@ -275,42 +265,38 @@ struct TokenBody {
     token: String,
 }
 
-/// Keeps a token once GitHub says it reads every private app. A token that
-/// doesn't is refused, and the one before stays.
+/// Keeps an app's token once GitHub says it reads the app's repository. A
+/// token that doesn't is refused, and the one before stays.
 async fn save_token(
     caller: Caller,
     State(state): State<AppState>,
+    Path(name): Path<String>,
     Json(body): Json<TokenBody>,
-) -> ApiResult<Json<TokenStatus>> {
-    let store = token_store(&state)?;
+) -> ApiResult<Json<AppView>> {
+    let (app, tokens) = private_app(&state, &name)?;
     let refused = |e: anyhow::Error| ApiError::BadRequest(format!("{e:#}"));
     let token = GithubToken::new(&body.token).map_err(refused)?;
-    let apps = private_apps(&state);
-    for app in &apps {
-        state
-            .releases
-            .try_token(app, &token)
-            .await
-            .map_err(refused)?;
-    }
-    store.save(token)?;
-    tracing::info!(user = caller.user, "GitHub token saved");
-    for app in &apps {
-        state.releases.check(app).await;
-    }
-    Ok(Json(status(&state)))
+    state
+        .releases
+        .try_token(app, &token)
+        .await
+        .map_err(refused)?;
+    tokens.save(&app.name, token)?;
+    tracing::info!(user = caller.user, app = app.name, "GitHub token saved");
+    state.releases.check(app).await;
+    Ok(Json(view(&state, &app.name).await?))
 }
 
 async fn remove_token(
     caller: Caller,
     State(state): State<AppState>,
-) -> ApiResult<Json<TokenStatus>> {
-    token_store(&state)?.remove()?;
-    tracing::info!(user = caller.user, "GitHub token removed");
-    for app in private_apps(&state) {
-        state.releases.check(&app).await;
-    }
-    Ok(Json(status(&state)))
+    Path(name): Path<String>,
+) -> ApiResult<Json<AppView>> {
+    let (app, tokens) = private_app(&state, &name)?;
+    tokens.remove(&app.name)?;
+    tracing::info!(user = caller.user, app = app.name, "GitHub token removed");
+    state.releases.check(app).await;
+    Ok(Json(view(&state, &app.name).await?))
 }
 
 #[derive(Deserialize)]
@@ -417,29 +403,23 @@ mod tests {
         app.github.make_private("Nikhil-Paleti/kite", TOKEN);
         let put = |token: &str| {
             let body = json!({ "token": token });
-            app.request_with(Method::PUT, "/api/github-token", Some(body), &[])
+            app.request_with(Method::PUT, "/api/apps/kite/github-token", Some(body), &[])
         };
+        let kite = async || app.get("/api/apps").await.1[1].clone();
 
-        let (code, body) = app.get("/api/github-token").await;
-        assert_eq!(code, StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({"set": false, "apps": [{"name": "kite", "repo": "Nikhil-Paleti/kite"}]})
-        );
-
+        assert_eq!(kite().await["private"], true);
         for bad in ["ghp_01234567890123456789", "github_pat_wrong00000"] {
             let (code, body) = put(bad).await;
             assert_eq!(code, StatusCode::BAD_REQUEST);
             assert!(!body.to_string().contains(bad), "{body}");
-            assert_eq!(app.get("/api/github-token").await.1["set"], false);
+            assert_eq!(kite().await["token_saved"], false);
         }
 
         let (code, body) = put(TOKEN).await;
         assert_eq!(code, StatusCode::OK);
-        assert_eq!(body["set"], true);
-        let (_, apps) = app.get("/api/apps").await;
-        assert_eq!(apps[1]["latest"]["tag"], "main-90aac0b", "checked at once");
-        for text in [body, apps, app.get("/api/github-token").await.1] {
+        assert_eq!(body["token_saved"], true);
+        assert_eq!(body["latest"]["tag"], "main-90aac0b", "checked at once");
+        for text in [body, app.get("/api/apps").await.1] {
             assert!(!text.to_string().contains("github_pat"), "{text}");
         }
 
@@ -448,14 +428,16 @@ mod tests {
             put("github_pat_wrong00000").await.0,
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(app.get("/api/github-token").await.1["set"], true);
+        assert_eq!(kite().await["token_saved"], true);
 
         let (code, body) = app
-            .request_with(Method::DELETE, "/api/github-token", None, &[])
+            .request_with(Method::DELETE, "/api/apps/kite/github-token", None, &[])
             .await;
-        assert_eq!((code, &body["set"]), (StatusCode::OK, &json!(false)));
-        let (_, apps) = app.get("/api/apps").await;
-        let error = apps[1]["check_error"].as_str().unwrap();
+        assert_eq!(
+            (code, &body["token_saved"]),
+            (StatusCode::OK, &json!(false))
+        );
+        let error = body["check_error"].as_str().unwrap();
         assert!(error.contains("needs a GitHub token"), "{error}");
     }
 
@@ -474,7 +456,7 @@ mod tests {
         let token = json!({"token": "github_pat_0123456789"});
         app.github
             .make_private("Nikhil-Paleti/kite", "github_pat_0123456789");
-        app.request_with(Method::PUT, "/api/github-token", Some(token), &[])
+        app.request_with(Method::PUT, "/api/apps/kite/github-token", Some(token), &[])
             .await;
         app.github.set_head("Nikhil-Paleti/kite", COMMIT);
         let (code, body) = app.post("/api/apps/kite/build", None).await;
@@ -507,14 +489,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn takes_no_token_when_every_app_is_public() {
-        let app = TestApp::new().await;
-        assert_eq!(app.get("/api/github-token").await.1["apps"], json!([]));
-        let body = json!({"token": "github_pat_0123456789"});
-        let (code, _) = app
-            .request_with(Method::PUT, "/api/github-token", Some(body), &[])
-            .await;
-        assert_eq!(code, StatusCode::BAD_REQUEST);
+    async fn takes_a_token_only_for_a_private_app() {
+        let app = TestApp::with_private_kite().await;
+        for (name, expect) in [
+            ("slate", StatusCode::BAD_REQUEST),
+            ("nope", StatusCode::NOT_FOUND),
+        ] {
+            let path = format!("/api/apps/{name}/github-token");
+            let body = json!({"token": "github_pat_0123456789"});
+            let (code, _) = app.request_with(Method::PUT, &path, Some(body), &[]).await;
+            assert_eq!(code, expect, "{name}");
+            let (code, _) = app.request_with(Method::DELETE, &path, None, &[]).await;
+            assert_eq!(code, expect, "{name}");
+        }
     }
 
     #[tokio::test]
