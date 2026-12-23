@@ -94,6 +94,16 @@ export class Otto {
     }
   }
 
+  /** Changes settings; what the page shows follows otto's answer. */
+  async set(change: Partial<Settings>): Promise<void> {
+    try {
+      this.settings = await api.set(change);
+      if (change.builds_listed) await this.load();
+    } catch (e) {
+      this.complain(e);
+    }
+  }
+
   /** Puts a release live (or builds one, with none given), asking first unless he turned that off. */
   ask(app: AppView, release: Release | null): void {
     if (this.settings?.ask_before_deploy === false) void this.deploy({ app, release });
