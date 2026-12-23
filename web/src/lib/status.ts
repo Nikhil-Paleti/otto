@@ -1,33 +1,29 @@
 // Words and colours for what otto shows about an app and its deploys.
-import type { DotState } from 'mica';
 import type { AppView, Deploy, DeployKind, DeployStatus, Release } from './types';
 
-/** `short` is for a history row, where the app's name needs the room on a phone. */
+/** `short` is for a row, where the app's name needs the room on a phone. */
 export const STATUS: Record<
   DeployStatus,
-  { label: string; short: string; dot: DotState; badge: 'info' | 'ok' | 'warn' | 'danger' | 'gray' }
+  { label: string; short: string; badge: 'info' | 'ok' | 'warn' | 'danger' | 'gray' }
 > = {
-  running: { label: 'Deploying', short: 'Deploying', dot: 'busy', badge: 'info' },
-  ok: { label: 'Deployed', short: 'Deployed', dot: 'ok', badge: 'ok' },
-  rolled_back: { label: 'Rolled back by itself', short: 'Rolled back', dot: 'warn', badge: 'warn' },
+  running: { label: 'Deploying', short: 'Deploying', badge: 'info' },
+  ok: { label: 'Deployed', short: 'Deployed', badge: 'ok' },
+  rolled_back: { label: 'Rolled back by itself', short: 'Rolled back', badge: 'warn' },
   broken: {
     label: "Failed, couldn't roll back",
     short: "Couldn't roll back",
-    dot: 'error',
     badge: 'danger',
   },
-  refused: { label: 'Refused, nothing changed', short: 'Refused', dot: 'off', badge: 'gray' },
+  refused: { label: 'Refused, nothing changed', short: 'Refused', badge: 'gray' },
   build_failed: {
     label: 'Build failed, nothing changed',
     short: 'Build failed',
-    dot: 'error',
     badge: 'danger',
   },
-  failed: { label: 'Failed', short: 'Failed', dot: 'error', badge: 'danger' },
+  failed: { label: 'Failed', short: 'Failed', badge: 'danger' },
   interrupted: {
     label: 'otto restarted mid-deploy',
     short: 'Interrupted',
-    dot: 'warn',
     badge: 'warn',
   },
 };
@@ -101,17 +97,6 @@ export function standing(app: AppView): Standing {
   if (builtNewer(app)) return { label: 'Built on the server', color: 'ok', group: 'ok' };
   if (app.current === app.latest.tag) return { label: 'Up to date', color: 'ok', group: 'ok' };
   return { label: 'Update ready', color: 'info', group: 'ready' };
-}
-
-/**
- * The release to roll back to: the newest one older than what runs now.
- * None when otto doesn't know what runs, or it's the oldest listed.
- */
-export function rollbackTarget(app: AppView): Release | null {
-  if (!app.current) return null;
-  const at = app.releases.findIndex((r) => r.tag === app.current);
-  if (at < 0) return (app.built_at && app.releases.find((r) => isOlder(r, app.built_at!))) || null;
-  return app.releases[at + 1] ?? null;
 }
 
 /** Whether a release is older than what runs, so putting it live is a rollback. */

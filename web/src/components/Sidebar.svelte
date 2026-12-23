@@ -7,6 +7,7 @@
 
   let { otto }: { otto: Otto } = $props();
   const at = $derived(otto.router.route);
+  const waiting = $derived((otto.apps ?? []).filter((a) => ['look', 'ready'].includes(standing(a).group)).length);
 </script>
 
 <Sidebar label="Sidebar">
@@ -18,7 +19,7 @@
   {/snippet}
 
   <NavSection label="Pages">
-    <NavItem label="Overview" href="/" active={at.page === 'overview'}>
+    <NavItem label="Overview" href="/" active={at.page === 'overview'} count={waiting}>
       {#snippet icon(active)}<Icon name="home" size="xl" filled={active} />{/snippet}
     </NavItem>
     <NavItem label="Deploys" href="/deploys" active={at.page === 'deploys' || at.page === 'deploy'}>

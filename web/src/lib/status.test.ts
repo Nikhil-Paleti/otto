@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canDeployLatest, isBefore, newerBuilds, rollbackTarget, shortTag, standing, whatHappens, whatWentWrong } from './status';
+import { canDeployLatest, isBefore, newerBuilds, shortTag, standing, whatHappens, whatWentWrong } from './status';
 import type { AppView, Deploy, DeployKind, DeployStatus, Release } from './types';
 
 const rel = (tag: string): Release => ({ tag, title: tag, published_at: null, url: '', site: false });
@@ -76,14 +76,6 @@ describe('status', () => {
     // A build that failed has no release to be newer than.
     const site = { ...app(null, []), can_build: true, last_deploy: deploy('build_failed', 'main-ddddddd', 'build') };
     expect(standing(site)).toMatchObject({ label: 'Build failed', group: 'look' });
-  });
-
-  it('rolls back to the release before the one that runs', () => {
-    const a = app('main-bbbbbbb', ['main-ccccccc', 'main-bbbbbbb', 'main-aaaaaaa']);
-    expect(rollbackTarget(a)?.tag).toBe('main-aaaaaaa');
-    expect(rollbackTarget(app('main-aaaaaaa', ['main-bbbbbbb', 'main-aaaaaaa']))).toBeNull();
-    expect(rollbackTarget(app(null, ['main-bbbbbbb', 'main-aaaaaaa']))).toBeNull();
-    expect(rollbackTarget(app('main-zzzzzzz', ['main-bbbbbbb']))).toBeNull();
   });
 
   it('tells a rollback from a deploy, and counts the newer builds', () => {
