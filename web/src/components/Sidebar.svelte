@@ -1,6 +1,7 @@
 <script lang="ts">
   // The app window's left side, laid out as slate's is: the one button for
-  // the whole app, the pages, each app, and at the bottom what otto is doing.
+  // the whole app, the pages, each app, and at the bottom what otto is doing
+  // with Settings beside it.
   import { AppMark, Button, Icon, NavItem, NavSection, Sidebar, StatusDot, formatRelative } from 'mica';
   import type { Otto } from '../lib/otto.svelte';
   import { newerBuilds, standing } from '../lib/status';
@@ -46,14 +47,17 @@
   {#snippet footer()}
     <div class="foot">
       {#if otto.problem}
-        <StatusDot size="sm" live state="warn" label="otto isn't answering" />
+        <StatusDot class="state" size="sm" live state="warn" label="otto isn't answering" />
       {:else if otto.running}
-        <StatusDot size="sm" live state="busy" label="Deploying {otto.running.app}" />
+        <StatusDot class="state" size="sm" live state="busy" label="Deploying {otto.running.app}" />
       {:else if otto.checkedAt}
-        <StatusDot size="sm" live state="ok" label="Checked {formatRelative(otto.checkedAt, otto.now)}" />
+        <StatusDot class="state" size="sm" live state="ok" label="Checked {formatRelative(otto.checkedAt, otto.now)}" />
       {:else}
-        <StatusDot size="sm" live state="busy" label="Checking GitHub…" />
+        <StatusDot class="state" size="sm" live state="busy" label="Checking GitHub…" />
       {/if}
+      <Button variant="ghost" size="sm" label="Settings" href="/settings/apps" aria-current={at.page === 'settings' ? 'page' : undefined}>
+        {#snippet icon()}<Icon name="settings" filled={at.page === 'settings'} />{/snippet}
+      </Button>
     </div>
   {/snippet}
 </Sidebar>
@@ -64,6 +68,13 @@
   }
 
   .foot {
+    display: flex;
+    align-items: center;
+    gap: var(--mica-space-2);
+  }
+
+  .foot :global(.state) {
+    flex: 1;
     padding-left: var(--mica-space-4);
   }
 </style>

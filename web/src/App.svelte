@@ -9,6 +9,7 @@
   import DeploysPage from './components/DeploysPage.svelte';
   import OverviewPage from './components/OverviewPage.svelte';
   import Phone from './components/Phone.svelte';
+  import Settings from './components/Settings.svelte';
   import Sidebar from './components/Sidebar.svelte';
   import { Otto } from './lib/otto.svelte';
   import { Router } from './lib/router.svelte';
@@ -59,6 +60,8 @@
     <DeploysPage {otto} app={route.app} phone={phone.current} />
   {:else if route.page === 'deploy'}
     {#key route.id}<DeployPage {otto} id={route.id} />{/key}
+  {:else if route.page === 'settings'}
+    <Settings {otto} section={route.section} phone={phone.current} />
   {:else}
     <OverviewPage {otto} />
   {/if}

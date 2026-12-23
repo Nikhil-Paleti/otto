@@ -40,7 +40,9 @@
     {/if}
   {/snippet}
   {#snippet end()}
-    {#if wrong && !noToken}
+    {#if noToken}
+      <Button size="sm" href="/settings/github">Add token</Button>
+    {:else if wrong}
       <Button size="sm" href="/deploys/{wrong.id}">See why</Button>
     {:else if group === 'ready' && app.latest}
       <Button size="sm" disabled={!!otto.running} onclick={() => otto.ask(app, app.latest)}>Deploy</Button>

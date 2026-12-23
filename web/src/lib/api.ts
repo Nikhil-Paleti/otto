@@ -36,6 +36,8 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 export const api = {
   config: () => call<Config>('GET', '/api/config'),
   settings: () => call<Settings>('GET', '/api/settings'),
+  /** Changes the settings given, and answers with all of them. */
+  set: (change: Partial<Settings>) => call<Settings>('PATCH', '/api/settings', change),
   apps: () => call<AppView[]>('GET', '/api/apps'),
   refresh: (app: string) => call<AppView>('POST', `/api/apps/${encodeURIComponent(app)}/refresh`),
   deploy: (app: string, release: string) =>

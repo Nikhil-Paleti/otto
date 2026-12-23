@@ -1,5 +1,5 @@
 <script lang="ts">
-  // otto on a phone: the page over its tabs, laid out as slate's phone is.
+  // otto on a phone: the page over three tabs, laid out as slate's phone is.
   // An app's page belongs to Overview and a deploy's to Deploys, where Back
   // goes.
   import { Button, Icon, Panel, TabBar, type IconName, type Tab } from 'mica';
@@ -9,14 +9,18 @@
   let { otto, children }: { otto: Otto; children: Snippet } = $props();
   const page = $derived(otto.router.route.page);
 
-  type At = 'overview' | 'deploys';
+  type At = 'overview' | 'deploys' | 'settings';
   const TABS: Tab<At>[] = [
     { value: 'overview', label: 'Overview' },
     { value: 'deploys', label: 'Deploys' },
+    { value: 'settings', label: 'Settings' },
   ];
-  const ICONS: Record<At, IconName> = { overview: 'home', deploys: 'clock' };
-  const at = $derived<At>(page === 'deploys' || page === 'deploy' ? 'deploys' : 'overview');
+  const ICONS: Record<At, IconName> = { overview: 'home', deploys: 'clock', settings: 'settings' };
+  const at = $derived<At>(page === 'app' ? 'overview' : page === 'deploy' ? 'deploys' : page);
 
+  function show(tab: At) {
+    otto.router.go(tab === 'settings' ? { page: tab, section: 'apps' } : { page: tab });
+  }
 </script>
 
 <div class="phone mica-frame">
@@ -33,7 +37,7 @@
     </div>
   </Panel>
 
-  <TabBar tabs={TABS} value={at} onchange={(tab) => otto.router.go({ page: tab })} label="Tabs">
+  <TabBar tabs={TABS} value={at} onchange={show} label="Tabs">
     {#snippet icon(tab, selected)}<Icon name={ICONS[tab.value]} size="xl" filled={selected} />{/snippet}
   </TabBar>
 </div>

@@ -5,7 +5,6 @@
   import { standing, type Group } from '../lib/status';
   import AppCard from './AppCard.svelte';
   import DeployRow from './DeployRow.svelte';
-  import GithubToken from './GithubToken.svelte';
 
   let { otto }: { otto: Otto } = $props();
 
@@ -40,8 +39,5 @@
         {#each newest as deploy (deploy.id)}<DeployRow {otto} {deploy} day />{/each}
       </ListGroup>
     {/if}
-    {#each (otto.apps ?? []).filter((a) => a.private) as app (app.name)}
-      <GithubToken {app} onchange={() => otto.load()} />
-    {/each}
   </div>
 </main>
