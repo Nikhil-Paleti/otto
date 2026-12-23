@@ -6,6 +6,7 @@
  */
 
 @import 'mica/tokens.css';
+@import 'mica/accents.css';
 
 :root,
 [data-theme] {

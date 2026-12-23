@@ -13,15 +13,23 @@
   import Sidebar from './components/Sidebar.svelte';
   import { Otto } from './lib/otto.svelte';
   import { Router } from './lib/router.svelte';
+  import { isAccent, keepTheme, showTheme } from './lib/theme';
 
   const router = new Router();
   const otto = new Otto(router);
   void otto.start();
 
-  /** Phone-sized screens (below mica's sm) get Phone instead of the sidebar. */
+  /** Phone-sized screens (below mica's sm) get tabs instead of the sidebar. */
   const phone = new MediaQuery(`(width < ${breakpoints.sm}px)`);
   const route = $derived(router.route);
   const app = $derived(route.page === 'app' ? otto.app(route.app) : undefined);
+
+  $effect(() => {
+    const color = otto.settings?.theme_color;
+    if (!isAccent(color)) return;
+    showTheme(color);
+    keepTheme(color);
+  });
 
   // Every 30 seconds, and every 3 while something runs.
   $effect(() => {

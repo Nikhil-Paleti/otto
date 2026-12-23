@@ -2,22 +2,28 @@
   // Settings, laid out as slate's are: on a computer the section names are
   // on the left and one section shows beside them; where there's no room for
   // both, like on a phone, it's one long page.
-  import { AppMark, Icon, ListRow, NavItem, NavSection, PageHeader, Subhead, Switch, breakpoints, type IconName } from 'mica';
+  import { AccentPicker, AppMark, Button, Icon, ListRow, NavItem, NavSection, PageHeader, Subhead, Switch, breakpoints, toast, type IconName } from 'mica';
   import type { Snippet } from 'svelte';
   import type { Otto } from '../lib/otto.svelte';
   import { SECTIONS, type SettingsSection } from '../lib/route';
   import { RANGES } from '../lib/settings';
+  import { shortTag } from '../lib/status';
+  import { isAccent } from '../lib/theme';
   import GithubToken from './GithubToken.svelte';
   import NumberSetting from './NumberSetting.svelte';
 
   let { otto, section: at, phone }: { otto: Otto; section: SettingsSection; phone: boolean } = $props();
   const set = $derived(otto.settings);
   const apps = $derived(otto.apps ?? []);
+  const own = $derived(otto.app('otto'));
 
   const TITLES: Record<SettingsSection, { title: string; icon: IconName }> = {
     apps: { title: 'Apps', icon: 'layers' },
     github: { title: 'GitHub', icon: 'cloud' },
     deploys: { title: 'Deploys', icon: 'clock' },
+    theme: { title: 'Theme', icon: 'sun' },
+    agents: { title: 'Agents', icon: 'bot' },
+    about: { title: 'About otto', icon: 'settings' },
   };
   let width = $state(0);
   /** Room for the section names beside a section; the width is 0 until it's measured. */
@@ -30,6 +36,16 @@
     if (beside) body.scrollTop = 0;
     else if (at !== 'apps') body.querySelector(`[data-section="${at}"]`)?.scrollIntoView({ block: 'start' });
   });
+
+  const address = `${location.origin}/mcp`;
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(address);
+      toast('Address copied');
+    } catch {
+      toast("Couldn't copy it here", { tone: 'problem' });
+    }
+  }
 </script>
 
 {#snippet appsRows()}
@@ -90,6 +106,61 @@
   {/if}
 {/snippet}
 
+{#snippet themeRows()}
+  {#if set}
+    <ListRow>
+      Theme color
+      {#snippet description()}One color for the whole app, on every device. Light or dark follows the device.{/snippet}
+      {#snippet end()}
+        <AccentPicker
+          label="Theme color"
+          hideLabel
+          value={isAccent(set.theme_color) ? set.theme_color : 'blue'}
+          onchange={(color) => void otto.set({ theme_color: color })}
+        />
+      {/snippet}
+    </ListRow>
+  {/if}
+{/snippet}
+
+{#snippet agentsRows()}
+  <ListRow>
+    Address for agents
+    {#snippet description()}{address}{/snippet}
+    {#snippet end()}
+      <Button size="sm" onclick={copy}>
+        {#snippet icon()}<Icon name="copy" />{/snippet}
+        Copy
+      </Button>
+    {/snippet}
+  </ListRow>
+  <ListRow>
+    What agents can do
+    {#snippet description()}They can see what runs, the builds and every log. They can't deploy or roll back.{/snippet}
+  </ListRow>
+{/snippet}
+
+{#snippet aboutRows()}
+  {#if own}
+    <ListRow>
+      Version
+      {#snippet description()}
+        {#if own.current}<span class="mono">{shortTag(own.current)}</span>{:else}Not known yet. otto knows after its first deploy of itself.{/if}
+      {/snippet}
+      {#snippet end()}<Button size="sm" href="/apps/otto">Open otto</Button>{/snippet}
+    </ListRow>
+  {/if}
+  {#if otto.user}
+    <ListRow>
+      Signed in
+      {#snippet description()}As {otto.user}{/snippet}
+      {#snippet end()}
+        {#if otto.config?.sign_out_url}<Button size="sm" href={otto.config.sign_out_url}>Sign out</Button>{/if}
+      {/snippet}
+    </ListRow>
+  {/if}
+{/snippet}
+
 {#snippet section(id: SettingsSection, rows: Snippet)}
   {#if !beside || at === id}
     <section aria-label={TITLES[id].title} data-section={id}>
@@ -115,6 +186,9 @@
       {@render section('apps', appsRows)}
       {@render section('github', githubRows)}
       {@render section('deploys', deploysRows)}
+      {@render section('theme', themeRows)}
+      {@render section('agents', agentsRows)}
+      {@render section('about', aboutRows)}
     </div>
   </div>
 </main>
@@ -196,6 +270,7 @@
 
   .body :global(.mica-list-row-end) {
     margin-left: 0;
+    /* No wider than the row, so the theme's colors go onto a second line on a phone. */
     max-width: 100%;
     padding-block: var(--mica-space-2);
   }
