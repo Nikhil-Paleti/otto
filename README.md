@@ -20,10 +20,10 @@ app built on [mica](https://github.com/Nikhil-Paleti/mica).
 1. Every app's repository builds a static x86_64 Linux binary on GitHub's
    runners when a change lands on `main`, and publishes it as a release
    tagged `main-<commit>` with a sha256 checksum beside it.
-2. otto asks GitHub for each app's releases every 10 minutes (and when you
-   press Check GitHub). Public repositories need no token; a private one
-   is read with a read-only token of its own, which you save on
-   otto's page.
+2. otto asks GitHub for each app's releases every 10 minutes, or as often as
+   you set, and when you press Check GitHub. Public repositories need no
+   token; a private one is read with a read-only token of its own, which you
+   save in Settings.
 3. Deploy runs `sudo -n /usr/local/sbin/otto-install <app> <release> <run>`.
    That root-owned script ([deploy/otto-install](deploy/otto-install)) is
    the only thing otto can do as root. It takes only an app it knows and a

@@ -14,16 +14,11 @@
     { group: 'ready', title: 'Ready to deploy', counted: true },
     { group: 'ok', title: 'Up to date', counted: true },
   ];
-  const signOutUrl = $derived(otto.config?.sign_out_url);
   const newest = $derived(otto.deploys.slice(0, 3));
 </script>
 
 <main class="otto-page" aria-label="Overview">
-  <PageHeader title="Overview" sticky>
-    {#snippet actions()}
-      {#if signOutUrl}<Button variant="ghost" href={signOutUrl}>Sign out</Button>{/if}
-    {/snippet}
-  </PageHeader>
+  <PageHeader title="Overview" sticky />
   <div class="otto-body">
     {#each GROUPS as { group, title, counted } (group)}
       {@const apps = (otto.apps ?? []).filter((a) => standing(a).group === group)}

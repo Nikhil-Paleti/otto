@@ -19,6 +19,7 @@ export class Otto {
   deploys = $state.raw<Deploy[]>([]);
   settings = $state.raw<Settings | null>(null);
   config = $state.raw<Config | null>(null);
+  user = $state<string | null>(null);
   /** Why the last look at otto didn't work. */
   problem = $state<string | null>(null);
   signedOut = $state(false);
@@ -67,8 +68,9 @@ export class Otto {
   /** What doesn't change on its own: asked for once. */
   async start(): Promise<void> {
     void this.load();
-    const [config, settings] = await Promise.allSettled([api.config(), api.settings()]);
+    const [config, me, settings] = await Promise.allSettled([api.config(), api.me(), api.settings()]);
     if (config.status === 'fulfilled') this.config = config.value;
+    if (me.status === 'fulfilled') this.user = me.value.user;
     if (settings.status === 'fulfilled') this.settings = settings.value;
   }
 

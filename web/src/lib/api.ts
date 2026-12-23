@@ -35,6 +35,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 
 export const api = {
   config: () => call<Config>('GET', '/api/config'),
+  me: () => call<{ user: string }>('GET', '/api/me'),
   settings: () => call<Settings>('GET', '/api/settings'),
   /** Changes the settings given, and answers with all of them. */
   set: (change: Partial<Settings>) => call<Settings>('PATCH', '/api/settings', change),

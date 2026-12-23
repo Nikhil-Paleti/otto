@@ -1,7 +1,7 @@
 // otto's pages and their addresses. otto's server answers every one of them
 // with the app (src/web.rs), so a reload or a copied link opens the same page.
 
-export const SECTIONS = ['apps', 'github', 'deploys'] as const;
+export const SECTIONS = ['apps', 'github', 'deploys', 'theme', 'agents', 'about'] as const;
 export type SettingsSection = (typeof SECTIONS)[number];
 
 export type Route =
