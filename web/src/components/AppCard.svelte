@@ -45,11 +45,9 @@
     {#if last}
       <dt>Last deploy</dt>
       <dd>
-        <button type="button" class="last" onclick={() => onopen(last.id)}>
-          <StatusDot state={STATUS[last.status].dot} label={STATUS[last.status].label} live={last.status === 'running'} />
-          <span class="mono">{shortTag(last.release)}</span>
-          <span class="when"><RelativeTime value={last.started_at} /></span>
-        </button>
+        <StatusDot state={STATUS[last.status].dot} label={STATUS[last.status].label} live={last.status === 'running'} />
+        <span class="mono">{shortTag(last.release)}</span>
+        <span class="when"><RelativeTime value={last.started_at} /></span>
       </dd>
     {/if}
   </dl>
@@ -76,25 +74,28 @@
       {#snippet icon()}<Icon name="refresh" />{/snippet}
       Check GitHub
     </Button>
+    {#if last}
+      <Button variant="ghost" onclick={() => onopen(last.id)}>View log</Button>
+    {/if}
   </div>
 </Card>
 
 <style>
   .head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: var(--mica-space-3);
+    gap: var(--mica-space-1) var(--mica-space-3);
   }
   h2 {
-    margin: 0;
-    font-size: var(--mica-font-size-lg);
+    font: var(--mica-type-title-large);
+    letter-spacing: var(--mica-tracking-title-large);
   }
   dl {
     display: grid;
     grid-template-columns: max-content 1fr;
     gap: var(--mica-space-2) var(--mica-space-4);
-    margin: var(--mica-space-4) 0 0;
   }
   dt {
     color: var(--mica-on-surface-variant);
@@ -109,6 +110,7 @@
   }
   .mono {
     font-family: var(--mica-font-mono);
+    letter-spacing: 0;
   }
   .title {
     color: var(--mica-on-surface-variant);
@@ -117,25 +119,12 @@
   .when {
     color: var(--mica-on-surface-variant);
   }
-  .last {
-    all: unset;
-    display: inline-flex;
-    align-items: center;
-    gap: var(--mica-space-2);
-    cursor: pointer;
-  }
-  .last:focus-visible {
-    outline: 2px solid var(--mica-app-accent);
-    outline-offset: 2px;
-  }
   .problem {
-    margin: var(--mica-space-3) 0 0;
     color: var(--mica-on-surface-variant);
   }
   .actions {
     display: flex;
     flex-wrap: wrap;
     gap: var(--mica-space-2);
-    margin-top: var(--mica-space-4);
   }
 </style>
