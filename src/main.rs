@@ -144,6 +144,15 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(!install.is_empty(), "OTTO_INSTALL is empty");
 
     let db = otto::db::Db::open(&args.db)?;
+    let settings = otto::settings::SettingsStore::open(
+        db.clone(),
+        otto::settings::Settings {
+            check_minutes: args.check_minutes.max(1),
+            deploy_wait_minutes: args.deploy_timeout_minutes.max(1),
+            ..Default::default()
+        },
+    )
+    .await?;
     let deployer = otto::deploy::Deployer::new(
         db,
         install,
@@ -178,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
         apps: args.apps.clone(),
         releases,
         deployer,
+        settings,
         builds: std::sync::Arc::new(builds),
     };
     let app = otto::app(state, auth, args.sign_out_url);

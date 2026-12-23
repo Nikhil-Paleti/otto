@@ -18,6 +18,7 @@ use crate::auth::{Auth, IdentityHeaders, ProxySecrets};
 use crate::db::Db;
 use crate::deploy::{Deploy, Deployer, Line};
 use crate::releases::Releases;
+use crate::settings::{Settings, SettingsStore};
 use crate::token::TokenStore;
 use crate::{AppState, app};
 
@@ -262,18 +263,23 @@ impl TestApp {
                 TokenStore::open(&dir.path().join("github-token")),
             );
         }
+        let db = Db::open_in_memory().unwrap();
+        let settings = SettingsStore::open(db.clone(), Settings::default())
+            .await
+            .unwrap();
         let state = AppState {
             apps: "slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite"
                 .parse()
                 .unwrap(),
             releases,
             deployer: Deployer::new(
-                Db::open_in_memory().unwrap(),
+                db,
                 vec![script.display().to_string()],
                 state_dir,
                 Duration::from_secs(10),
             )
             .poll_every(Duration::from_millis(10)),
+            settings,
             builds: Arc::new(if private_kite {
                 ["kite".to_owned()].into()
             } else {
