@@ -101,21 +101,21 @@
 
 <style>
   h2 {
-    margin: 0;
-    font-size: var(--mica-font-size-lg);
+    font: var(--mica-type-title-large);
+    letter-spacing: var(--mica-tracking-title-large);
   }
   p {
-    margin: var(--mica-space-3) 0 0;
     color: var(--mica-on-surface-variant);
     overflow-wrap: anywhere;
   }
   form {
-    margin-top: var(--mica-space-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--mica-space-3);
   }
   .actions {
     display: flex;
     flex-wrap: wrap;
     gap: var(--mica-space-2);
-    margin-top: var(--mica-space-4);
   }
 </style>
