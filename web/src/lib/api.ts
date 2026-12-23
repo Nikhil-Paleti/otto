@@ -49,7 +49,13 @@ export const api = {
     call<AppView>('PUT', `/api/apps/${encodeURIComponent(app)}/github-token`, { token }),
   remove_token: (app: string) =>
     call<AppView>('DELETE', `/api/apps/${encodeURIComponent(app)}/github-token`),
-  history: (limit = 30) => call<Deploy[]>('GET', `/api/deploys?limit=${limit}`),
+  /** Newest first; `before` is the id of the oldest one already here. */
+  history: (limit = 30, { app, before }: { app?: string; before?: number } = {}) => {
+    const q = new URLSearchParams({ limit: `${limit}` });
+    if (app) q.set('app', app);
+    if (before) q.set('before', `${before}`);
+    return call<Deploy[]>('GET', `/api/deploys?${q}`);
+  },
   deploy_log: (id: number, after: number) =>
     call<{ deploy: Deploy; lines: Line[] }>('GET', `/api/deploys/${id}?after=${after}`),
 };

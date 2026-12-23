@@ -7,7 +7,8 @@
 //! - `PUT /api/apps/{app}/github-token` with `{"token": "github_pat_..."}`: check
 //!   a private app's token and keep it.
 //! - `DELETE /api/apps/{app}/github-token`: forget it.
-//! - `GET /api/deploys?app=slate&limit=50`: the history, newest first.
+//! - `GET /api/deploys?app=slate&limit=50&before=120`: the history, newest
+//!   first, from before deploy 120.
 //! - `GET /api/deploys/{id}?after=12`: one deploy and its log lines after line 12.
 
 use axum::extract::{Path, Query, State};
@@ -303,6 +304,7 @@ async fn remove_token(
 struct HistoryQuery {
     app: Option<String>,
     limit: Option<i64>,
+    before: Option<i64>,
 }
 
 async fn history(
@@ -311,7 +313,8 @@ async fn history(
     Query(q): Query<HistoryQuery>,
 ) -> ApiResult<Json<Vec<Deploy>>> {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    Ok(Json(state.deployer.history(q.app, limit).await?))
+    let deploys = state.deployer.history_before(q.app, q.before, limit);
+    Ok(Json(deploys.await?))
 }
 
 #[derive(Deserialize)]
@@ -341,6 +344,7 @@ async fn one_deploy(
 
 #[cfg(test)]
 mod tests {
+    use crate::deploy::Kind;
     use crate::testutil::TestApp;
     use axum::http::{Method, StatusCode};
     use serde_json::json;
@@ -486,6 +490,29 @@ mod tests {
         assert_eq!(body["kind"], "rollback", "{body}");
         app.wait_for_end(body["id"].as_i64().unwrap()).await;
         assert_eq!(app.get("/api/apps").await.1[1]["built_at"], json!(null));
+    }
+
+    #[tokio::test]
+    async fn goes_back_through_the_history_a_page_at_a_time() {
+        let app = TestApp::new().await;
+        for name in ["slate", "kite", "slate", "kite", "slate"] {
+            let deployer = &app.state.deployer;
+            let id = deployer
+                .start(name, "main-90aac0b", Kind::Deploy, "n")
+                .await
+                .unwrap();
+            app.wait_for_end(id).await;
+        }
+        let ids = async |query: &str| {
+            let body = app.get(&format!("/api/deploys?limit=2{query}")).await.1;
+            let ids = body.as_array().unwrap().iter();
+            ids.map(|d| d["id"].as_i64().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids("").await, [5, 4]);
+        assert_eq!(ids("&before=4").await, [3, 2]);
+        assert_eq!(ids("&before=2").await, [1]);
+        assert_eq!(ids("&app=slate&before=5").await, [3, 1]);
+        assert!(ids("&before=1").await.is_empty());
     }
 
     #[tokio::test]
