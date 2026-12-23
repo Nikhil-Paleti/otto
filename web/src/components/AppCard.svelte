@@ -97,7 +97,7 @@
     margin: var(--mica-space-4) 0 0;
   }
   dt {
-    color: var(--mica-text-3);
+    color: var(--mica-on-surface-variant);
   }
   dd {
     margin: 0;
@@ -111,11 +111,11 @@
     font-family: var(--mica-font-mono);
   }
   .title {
-    color: var(--mica-text-2);
+    color: var(--mica-on-surface-variant);
     overflow-wrap: anywhere;
   }
   .when {
-    color: var(--mica-text-3);
+    color: var(--mica-on-surface-variant);
   }
   .last {
     all: unset;
@@ -130,7 +130,7 @@
   }
   .problem {
     margin: var(--mica-space-3) 0 0;
-    color: var(--mica-text-2);
+    color: var(--mica-on-surface-variant);
   }
   .actions {
     display: flex;

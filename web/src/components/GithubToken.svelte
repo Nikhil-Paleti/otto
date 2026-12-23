@@ -106,7 +106,7 @@
   }
   p {
     margin: var(--mica-space-3) 0 0;
-    color: var(--mica-text-2);
+    color: var(--mica-on-surface-variant);
     overflow-wrap: anywhere;
   }
   form {

@@ -96,7 +96,7 @@
     font-family: var(--mica-font-mono);
   }
   .dim {
-    color: var(--mica-text-3);
+    color: var(--mica-on-surface-variant);
   }
   pre {
     max-height: 60vh;
