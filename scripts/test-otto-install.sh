@@ -264,7 +264,7 @@ new_dist() {
 }
 reset_site() {
 	reset
-	rm -rf "$root/www" "$root/caddy-down" "$root/token" "$root/curl-calls"
+	rm -rf "$root/www" "$root/caddy-down" "$root/token" "$root/token-website" "$root/curl-calls"
 	(umask 077 && echo "$TOKEN" >"$root/token")
 	mkdir -p "$www.releases/by-hand"
 	echo "old page" >"$www.releases/by-hand/index.html"
@@ -306,6 +306,11 @@ expect "no service was touched" '! grep -q . "$root/calls" 2>/dev/null'
 expect "the token is in no log, output or command line" \
 	'grep -q "releases/assets/" "$root/curl-calls" && ! grep -rqF "$TOKEN" "$root/curl-calls" "$root/out" "$root/state"'
 
+before_site='mv "$root/token" "$root/token-website"; echo github_pat_shared0123456789 >"$root/token"'
+check_site "uses the site's own token over the shared one" 0 main-5555555
+before_site='mv "$root/token" "$root/token-slate"'
+check_site "never uses another app's token" 12 main-5555555
+rm "$root/token-slate"
 before_site='rm "$root/token"'
 check_site "refuses a private repository without a token" 12 main-5555555
 expect "it says where to add one" 'grep -q "on otto.s page" "$root/out"'
