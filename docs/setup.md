@@ -222,10 +222,10 @@ repository. Do these in order, once.
    curl -s http://127.0.0.1:8003/healthz    # {"ok":true}
    ```
 
-5. **Give otto a GitHub token**, on its page. The link there opens GitHub's
+5. **Give otto a GitHub token** for this app, on its page. The link there opens GitHub's
    form filled in; pick only `nikhil-paleti.github.io` under Repository
    access, and leave Contents on Read-only. otto checks it, keeps it in
-   `/var/lib/otto/github-token` and never shows it again. It can read
+   `/var/lib/otto/github-token-website` and never shows it again. It can read
    everything in that one repository, its history too, and change nothing.
    When it expires, the site's card says so: press Replace.
 

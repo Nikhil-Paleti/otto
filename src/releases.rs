@@ -4,12 +4,12 @@
 //! memory. GitHub's own list isn't newest first, so otto can't just take the
 //! first page.
 //!
-//! otto sends no token, except for the apps listed as private: it reads those
-//! with a read-only one. GitHub lets a server ask
+//! otto sends no token, except for the apps listed as private: it reads each
+//! of those with a read-only one of its own. GitHub lets a server ask
 //! 60 times an hour without one. Each check asks once per 100 releases, so
 //! three apps with under 100 releases each, every ten minutes, is 18.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use crate::apps::{App, Apps, asset_name, is_release_tag, site_asset_name};
 use crate::settings::{MOST_BUILDS, Settings, SettingsStore};
-use crate::token::{GithubToken, TokenStore};
+use crate::token::{GithubToken, Tokens};
 
 /// GitHub's API, unless a test points otto elsewhere.
 pub const GITHUB_API: &str = "https://api.github.com";
@@ -68,8 +68,8 @@ pub struct Releases {
     http: reqwest::Client,
     api: Arc<str>,
     checks: Arc<RwLock<HashMap<String, Check>>>,
-    /// The apps whose repositories are private, and where their token is.
-    private: Option<(Arc<HashSet<String>>, TokenStore)>,
+    /// The tokens of the apps whose repositories are private.
+    tokens: Option<Tokens>,
 }
 
 impl Releases {
@@ -78,33 +78,31 @@ impl Releases {
             http,
             api: api.trim_end_matches('/').into(),
             checks: Arc::default(),
-            private: None,
+            tokens: None,
         }
     }
 
-    /// Reads these apps' releases with the token in `store`, and no other
+    /// Reads each private app's releases with its own token, and no other
     /// app's.
-    pub fn with_private(mut self, apps: HashSet<String>, store: TokenStore) -> Self {
-        self.private = Some((Arc::new(apps), store));
+    pub fn with_tokens(mut self, tokens: Tokens) -> Self {
+        self.tokens = Some(tokens);
         self
     }
 
-    /// Where the token for the private apps is kept, if there are any.
-    pub fn token_store(&self) -> Option<&TokenStore> {
-        self.private.as_ref().map(|(_, store)| store)
+    /// The tokens, if any app's repository is private.
+    pub fn tokens(&self) -> Option<&Tokens> {
+        self.tokens.as_ref()
     }
 
     pub fn is_private(&self, app: &str) -> bool {
-        self.private
-            .as_ref()
-            .is_some_and(|(apps, _)| apps.contains(app))
+        self.tokens.as_ref().is_some_and(|t| t.is_private(app))
     }
 
     /// The token to read `app` with: none for a public app, and an error
     /// for a private one until the owner adds a token.
     fn token_for(&self, app: &str) -> anyhow::Result<Option<GithubToken>> {
-        match &self.private {
-            Some((apps, store)) if apps.contains(app) => match store.get() {
+        match &self.tokens {
+            Some(tokens) if tokens.is_private(app) => match tokens.get(app) {
                 Some(token) => Ok(Some(token)),
                 None => anyhow::bail!(
                     "{app}'s repository is private; otto needs a GitHub token to read it"
@@ -445,21 +443,24 @@ mod tests {
         gh.set_releases("Nikhil-Paleti/slate", &["main-bbbbbbb"]);
         gh.make_private("Nikhil-Paleti/website", TOKEN);
         let dir = tempfile::tempdir().unwrap();
-        let store = TokenStore::open(&dir.path().join("github-token"));
-        let releases = Releases::new(reqwest::Client::new(), &gh.url)
-            .with_private(HashSet::from(["website".to_owned()]), store.clone());
+        let private = ["website".to_owned()].into();
+        let tokens = Tokens::open(&dir.path().join("github-token"), private);
+        let releases = Releases::new(reqwest::Client::new(), &gh.url).with_tokens(tokens.clone());
 
         let c = releases.check(&app("website")).await;
         assert!(c.error.unwrap().contains("needs a GitHub token"));
 
-        store
-            .save(GithubToken::new("github_pat_expired0000").unwrap())
-            .unwrap();
+        let save = |token| {
+            tokens
+                .save("website", GithubToken::new(token).unwrap())
+                .unwrap()
+        };
+        save("github_pat_expired0000");
         let error = releases.check(&app("website")).await.error.unwrap();
         assert!(error.contains("may have expired"), "{error}");
         assert!(!error.contains("github_pat"), "{error}");
 
-        store.save(GithubToken::new(TOKEN).unwrap()).unwrap();
+        save(TOKEN);
         assert_eq!(releases.check(&app("website")).await.releases.len(), 1);
         // The fake refuses a token sent to a public repository.
         assert_eq!(releases.check(&app("slate")).await.releases.len(), 1);

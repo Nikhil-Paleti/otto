@@ -1,17 +1,17 @@
 <script lang="ts">
-  // The GitHub token for the private apps: paste it once, then replace or
-  // remove it. otto never sends it back, so this only knows if there is one.
+  // A private app's GitHub token: paste it once, then replace or remove it.
+  // otto never sends it back, so this only knows if there is one.
   import { Button, Card, ConfirmDialog, TextField } from 'mica';
   import { api } from '../lib/api';
   import { newTokenUrl } from '../lib/token';
-  import type { TokenStatus } from '../lib/types';
+  import type { AppView } from '../lib/types';
 
   interface Props {
-    status: TokenStatus;
-    onchange: (status: TokenStatus) => void;
+    app: AppView;
+    onchange: () => void;
   }
 
-  let { status, onchange }: Props = $props();
+  let { app, onchange }: Props = $props();
 
   let editing = $state(false);
   let token = $state('');
@@ -19,15 +19,13 @@
   let saving = $state(false);
   let removeOpen = $state(false);
 
-  const names = $derived(status.apps.map((a) => a.name).join(', '));
-  const repos = $derived(status.apps.map((a) => a.repo).join(', '));
-
   async function save(e: SubmitEvent) {
     e.preventDefault();
     saving = true;
     problem = undefined;
     try {
-      onchange(await api.save_token(token));
+      await api.save_token(app.name, token);
+      onchange();
       editing = false;
     } catch (e) {
       problem = e instanceof Error ? e.message : String(e);
@@ -40,17 +38,18 @@
   async function remove() {
     problem = undefined;
     try {
-      onchange(await api.remove_token());
+      await api.remove_token(app.name);
+      onchange();
     } catch (e) {
       problem = e instanceof Error ? e.message : String(e);
     }
   }
 </script>
 
-<Card label="GitHub token">
-  <h2>GitHub token</h2>
-  {#if status.set && !editing}
-    <p>otto has a token to read {names}. It's kept on the server and never shown again.</p>
+<Card label={`GitHub token for ${app.name}`}>
+  <h2>GitHub token for {app.name}</h2>
+  {#if app.token_saved && !editing}
+    <p>otto has a token to read {app.name} and nothing else. It's kept on the server and never shown again.</p>
     {#if problem}<p>{problem}</p>{/if}
     <div class="actions">
       <Button onclick={() => (editing = true)}>Replace</Button>
@@ -58,9 +57,9 @@
     </div>
   {:else}
     <p>
-      {names} is in a private repository, so otto needs a token to read it.
-      <a href={newTokenUrl(status.apps)} target="_blank" rel="noreferrer">Make one on GitHub</a>:
-      under Repository access pick only {repos}, and leave Contents on Read-only.
+      {app.name} is in a private repository, so otto needs a token to read it.
+      <a href={newTokenUrl(app)} target="_blank" rel="noreferrer">Make one on GitHub</a>:
+      under Repository access pick only {app.repo}, and leave Contents on Read-only.
     </p>
     <form onsubmit={save}>
       <TextField
@@ -76,7 +75,7 @@
       />
       <div class="actions">
         <Button variant="primary" type="submit" loading={saving} disabled={!token.trim()}>Save</Button>
-        {#if status.set}
+        {#if app.token_saved}
           <Button
             variant="ghost"
             onclick={() => {
@@ -93,8 +92,8 @@
 
 <ConfirmDialog
   bind:open={removeOpen}
-  title="Remove the GitHub token?"
-  description={`otto can't deploy ${names} until you add another. The token itself keeps working until you delete it on GitHub.`}
+  title={`Remove ${app.name}'s token?`}
+  description={`otto can't deploy ${app.name} until you add another. The token itself keeps working until you delete it on GitHub.`}
   confirm="Remove"
   onconfirm={remove}
 />

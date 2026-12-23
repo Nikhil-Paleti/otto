@@ -8,7 +8,7 @@
   import History from './components/History.svelte';
   import { api, ApiError } from './lib/api';
   import { shortTag, STATUS, whatBuildingDoes, whatHappens } from './lib/status';
-  import type { AppView, Deploy, Release, TokenStatus } from './lib/types';
+  import type { AppView, Deploy, Release } from './lib/types';
 
   let apps = $state<AppView[] | null>(null);
   let history = $state<Deploy[]>([]);
@@ -17,7 +17,6 @@
   let signOutUrl = $state<string | null>(null);
   let watching = $state<number | null>(null);
   let refreshing = $state<string | null>(null);
-  let token = $state<TokenStatus | null>(null);
 
   // A deploy or rollback waiting for a yes.
   let asking = $state<{ app: AppView; release: Release; kind: 'deploy' | 'rollback' } | null>(null);
@@ -46,10 +45,6 @@
 
   void api.config().then(
     (c) => (signOutUrl = c.sign_out_url),
-    () => {},
-  );
-  void api.token().then(
-    (t) => (token = t),
     () => {},
   );
   void load();
@@ -138,15 +133,9 @@
         <DeployLog id={watching} onclose={() => (watching = null)} onfinished={finished} />
       {/if}
 
-      {#if token?.apps.length}
-        <GithubToken
-          status={token}
-          onchange={(t) => {
-            token = t;
-            void load();
-          }}
-        />
-      {/if}
+      {#each apps.filter((a) => a.private) as app (app.name)}
+        <GithubToken {app} onchange={load} />
+      {/each}
 
       <History deploys={history} selected={watching} onopen={(id) => (watching = id)} />
     {/if}

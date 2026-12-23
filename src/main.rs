@@ -54,8 +54,8 @@ struct Args {
     github_api: String,
 
     /// The apps whose repositories are private, by name, comma-separated.
-    /// otto reads their releases with the GitHub token the owner saves on
-    /// otto's page, and no other app's.
+    /// otto reads each one's releases with a GitHub token of its own, which
+    /// the owner saves on otto's page.
     #[arg(long, env = "OTTO_PRIVATE_APPS", value_delimiter = ',')]
     private_apps: Vec<String>,
 
@@ -64,8 +64,8 @@ struct Args {
     #[arg(long, env = "OTTO_BUILD_APPS", value_delimiter = ',')]
     build_apps: Vec<String>,
 
-    /// Where otto keeps that token. Default: `github-token` next to the
-    /// database, where the install script looks for it.
+    /// Where otto keeps those tokens: this name, `-`, and the app. Default:
+    /// `github-token` next to the database, where the install script looks.
     #[arg(long, env = "OTTO_GITHUB_TOKEN_FILE", value_name = "PATH")]
     github_token_file: Option<PathBuf>,
 
@@ -177,7 +177,7 @@ async fn main() -> anyhow::Result<()> {
             .github_token_file
             .clone()
             .unwrap_or_else(|| args.db.with_file_name("github-token"));
-        releases = releases.with_private(private, otto::token::TokenStore::open(&path));
+        releases = releases.with_tokens(otto::token::Tokens::open(&path, private));
     }
     releases.spawn_poller(args.apps.clone(), settings.clone());
     let state = otto::AppState {

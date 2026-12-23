@@ -50,16 +50,14 @@ export interface AppView {
   checked_at: number | null;
   check_error: string | null;
   last_deploy: Deploy | null;
+  /** Its repository is private, so otto reads it with a token of its own. */
+  private: boolean;
+  /** Whether otto has that token. */
+  token_saved: boolean;
   /** The server can build this app itself. */
   can_build: boolean;
   /** When the server built what runs now; null when that's a release. */
   built_at: string | null;
-}
-
-/** Whether otto has a GitHub token, and the private apps it's for. */
-export interface TokenStatus {
-  set: boolean;
-  apps: { name: string; repo: string }[];
 }
 
 export interface Config {
