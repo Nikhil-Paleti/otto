@@ -44,7 +44,8 @@ struct Args {
     #[arg(long, env = "OTTO_STATE_DIR", default_value = "/var/lib/otto-install")]
     state_dir: PathBuf,
 
-    /// Minutes between asking GitHub for new releases.
+    /// Minutes between asking GitHub for new releases, until the owner sets
+    /// that on otto's page.
     #[arg(long, env = "OTTO_CHECK_MINUTES", default_value_t = 10)]
     check_minutes: u64,
 
@@ -68,8 +69,9 @@ struct Args {
     #[arg(long, env = "OTTO_GITHUB_TOKEN_FILE", value_name = "PATH")]
     github_token_file: Option<PathBuf>,
 
-    /// Minutes otto waits for one deploy's result. A little longer than
-    /// the install's own limit (15 minutes), so its result arrives first.
+    /// Minutes otto waits for one deploy's result, until the owner sets that
+    /// on otto's page. A little longer than the install's own limit (15
+    /// minutes), so its result arrives first.
     #[arg(long, env = "OTTO_DEPLOY_TIMEOUT_MINUTES", default_value_t = 17)]
     deploy_timeout_minutes: u64,
 
@@ -153,12 +155,10 @@ async fn main() -> anyhow::Result<()> {
         },
     )
     .await?;
-    let deployer = otto::deploy::Deployer::new(
-        db,
-        install,
-        args.state_dir.clone(),
-        Duration::from_secs(args.deploy_timeout_minutes.max(1) * 60),
-    );
+    let deployer = otto::deploy::Deployer::new(db, install, args.state_dir.clone(), {
+        let settings = settings.clone();
+        move || Duration::from_secs(settings.get().deploy_wait_minutes * 60)
+    });
     let (resumed, interrupted) = deployer.resume().await?;
     if resumed > 0 {
         tracing::info!(
@@ -179,10 +179,7 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| args.db.with_file_name("github-token"));
         releases = releases.with_private(private, otto::token::TokenStore::open(&path));
     }
-    releases.spawn_poller(
-        args.apps.clone(),
-        Duration::from_secs(args.check_minutes.max(1) * 60),
-    );
+    releases.spawn_poller(args.apps.clone(), settings.clone());
     let state = otto::AppState {
         apps: args.apps.clone(),
         releases,

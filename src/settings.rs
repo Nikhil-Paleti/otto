@@ -24,7 +24,9 @@ use crate::error::{ApiError, ApiResult};
 const CHECK_MINUTES: (u64, u64) = (5, 1440);
 /// The install ends itself after 15 minutes, and otto has to outwait it.
 const DEPLOY_WAIT_MINUTES: (u64, u64) = (16, 240);
-const BUILDS_LISTED: (u64, u64) = (1, 100);
+const BUILDS_LISTED: (u64, u64) = (1, MOST_BUILDS);
+/// The most releases an app can list, and so how many otto keeps.
+pub const MOST_BUILDS: u64 = 100;
 /// mica's theme colors.
 const THEME_COLORS: [&str; 8] = [
     "blue", "violet", "magenta", "red", "orange", "yellow", "green", "cyan",
@@ -80,6 +82,11 @@ fn given<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 }
 
 impl Change {
+    #[cfg(test)]
+    pub(crate) fn from_json(json: serde_json::Value) -> Self {
+        serde_json::from_value(json).unwrap()
+    }
+
     fn check(&self) -> Result<(), String> {
         let whole = |name: &str, value: Option<Option<u64>>, (min, max): (u64, u64)| match value {
             Some(Some(n)) if n < min || n > max => {
@@ -178,7 +185,12 @@ impl SettingsStore {
         self.now.borrow().clone()
     }
 
-    async fn change(&self, change: Change) -> ApiResult<Settings> {
+    /// The settings now, and word of each change to them.
+    pub fn watch(&self) -> watch::Receiver<Settings> {
+        self.now.subscribe()
+    }
+
+    pub(crate) async fn change(&self, change: Change) -> ApiResult<Settings> {
         change.check().map_err(ApiError::BadRequest)?;
         let (start, sender) = (self.start.clone(), self.now.clone());
         let now = self

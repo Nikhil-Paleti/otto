@@ -75,7 +75,10 @@ pub(crate) async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
         .apps
         .get(name)
         .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?;
-    let check = state.releases.get(&app.name);
+    let mut check = state.releases.get(&app.name);
+    check
+        .releases
+        .truncate(state.settings.get().builds_listed as usize);
     let last_deploy = state
         .deployer
         .history(Some(app.name.clone()), 1)
@@ -381,6 +384,28 @@ mod tests {
 
         let (code, _) = app.post("/api/apps/tessera/refresh", None).await;
         assert_eq!(code, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn lists_as_many_builds_as_the_settings_say() {
+        let app = TestApp::new().await;
+        let tags: Vec<String> = (0..30).map(|n| format!("main-{n:07x}")).collect();
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        app.github.set_releases("Nikhil-Paleti/slate", &tags);
+        app.post("/api/apps/slate/refresh", None).await;
+        let listed = async || {
+            app.get("/api/apps").await.1[0]["releases"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(listed().await, 20);
+        for (n, expect) in [(25, 25), (5, 5), (100, 30)] {
+            let change = Some(json!({ "builds_listed": n }));
+            app.request_with(Method::PATCH, "/api/settings", change, &[])
+                .await;
+            assert_eq!(listed().await, expect);
+        }
     }
 
     #[tokio::test]
