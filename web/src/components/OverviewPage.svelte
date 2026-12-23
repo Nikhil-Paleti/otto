@@ -1,15 +1,16 @@
 <script lang="ts">
-  // Each app with its Deploy and Rollback buttons, and the history underneath.
-  import { Button, PageHeader, toast } from 'mica';
+  // Each app with its Deploy and Rollback buttons, and the newest deploys underneath.
+  import { Button, ListGroup, PageHeader, toast } from 'mica';
   import { api } from '../lib/api';
   import type { Otto } from '../lib/otto.svelte';
   import type { AppView } from '../lib/types';
   import AppCard from './AppCard.svelte';
+  import DeployRow from './DeployRow.svelte';
   import GithubToken from './GithubToken.svelte';
-  import History from './History.svelte';
 
   let { otto }: { otto: Otto } = $props();
   const apps = $derived(otto.apps ?? []);
+  const newest = $derived(otto.deploys.slice(0, 3));
   const signOutUrl = $derived(otto.config?.sign_out_url);
 
   let refreshing = $state<string | null>(null);
@@ -44,6 +45,11 @@
       <GithubToken {app} onchange={() => otto.load()} />
     {/each}
 
-    <History deploys={otto.deploys} />
+    {#if newest.length}
+      <ListGroup title="Latest deploys" collapsible={false}>
+        {#snippet actions()}<Button variant="ghost" size="sm" href="/deploys">See all</Button>{/snippet}
+        {#each newest as deploy (deploy.id)}<DeployRow {otto} {deploy} day />{/each}
+      </ListGroup>
+    {/if}
   </div>
 </main>

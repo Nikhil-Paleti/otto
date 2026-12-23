@@ -20,6 +20,9 @@
     <NavItem label="Overview" href="/" active={at.page === 'overview'}>
       {#snippet icon(active)}<Icon name="home" size="xl" filled={active} />{/snippet}
     </NavItem>
+    <NavItem label="Deploys" href="/deploys" active={at.page === 'deploys' || at.page === 'deploy'}>
+      {#snippet icon(active)}<Icon name="clock" size="xl" filled={active} />{/snippet}
+    </NavItem>
   </NavSection>
 
   {#snippet footer()}
