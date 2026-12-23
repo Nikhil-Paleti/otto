@@ -23,8 +23,8 @@
 # checked like any download.
 #
 # An app with a private repository (private=1 below) is downloaded with the
-# read-only GitHub token the owner saved on otto's page. otto can write that
-# file, so it's read as otto and must look like a token. The token is never
+# read-only GitHub token the owner saved for it on otto's page. otto can write
+# that file, so it's read as otto and must look like a token. The token is never
 # printed, logged or put on a command line, and goes to api.github.com only.
 #
 # otto runs this through one sudoers rule (deploy/otto.sudoers). It is the
@@ -65,7 +65,8 @@ export LC_ALL=C
 
 # Where otto-install keeps what each app runs, its backups and its logs.
 STATE=/var/lib/otto-install
-# Where otto keeps the GitHub token for private repositories.
+# Where otto keeps GitHub tokens for private repositories: each app's own is
+# in this name with -<app> after it, and an app without one uses this file.
 TOKEN_FILE=/var/lib/otto/github-token
 # Backups kept per app (each is a binary and a copy of the database, or for
 # a site, its folder of files).
@@ -251,8 +252,10 @@ if ((private)); then
 	command -v jq >/dev/null || refuse "$app needs jq: sudo apt install jq"
 	# As otto, so a link put there leads only to what otto can read anyway;
 	# a little of it, and not for long, whatever it is.
-	token=$(timeout 5 runuser -u "$RUN_USER" -- head -c 300 -- "$TOKEN_FILE" 2>/dev/null | tr -d '\0\n')
-	[[ -n $token ]] || refuse "$app's repository is private; save a GitHub token on otto's page first"
+	read_token() { timeout 5 runuser -u "$RUN_USER" -- head -c 300 -- "$1" 2>/dev/null | tr -d '\0\n'; }
+	token=$(read_token "$TOKEN_FILE-$app")
+	[[ -n $token ]] || token=$(read_token "$TOKEN_FILE")
+	[[ -n $token ]] || refuse "$app's repository is private; save a GitHub token for it on otto's page first"
 	[[ $token =~ ^github_pat_[A-Za-z0-9_]{10,244}$ ]] || refuse "what otto saved isn't a GitHub token; save it again on its page"
 	(umask 077 && printf 'Authorization: Bearer %s\n' "$token" >"$work/auth")
 	unset token
