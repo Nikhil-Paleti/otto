@@ -3,6 +3,8 @@
   // Phone instead.
   import { Button, EmptyState, Panel, SkeletonRows, Toaster, breakpoints } from 'mica';
   import { MediaQuery } from 'svelte/reactivity';
+  import Asks from './components/Asks.svelte';
+  import DeployPage from './components/DeployPage.svelte';
   import OverviewPage from './components/OverviewPage.svelte';
   import Phone from './components/Phone.svelte';
   import Sidebar from './components/Sidebar.svelte';
@@ -15,6 +17,7 @@
 
   /** Phone-sized screens (below mica's sm) get Phone instead of the sidebar. */
   const phone = new MediaQuery(`(width < ${breakpoints.sm}px)`);
+  const route = $derived(router.route);
 
   // Every 30 seconds, and every 3 while something runs.
   $effect(() => {
@@ -41,6 +44,8 @@
     </EmptyState>
   {:else if otto.apps === null}
     <div class="loading"><SkeletonRows count={6} leading="icon" description label="Loading apps" /></div>
+  {:else if route.page === 'deploy'}
+    {#key route.id}<DeployPage {otto} id={route.id} />{/key}
   {:else}
     <OverviewPage {otto} />
   {/if}
@@ -57,6 +62,7 @@
   </div>
 {/if}
 
+<Asks {otto} />
 <Toaster />
 
 <style>

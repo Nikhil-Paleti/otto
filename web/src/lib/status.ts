@@ -1,13 +1,13 @@
 // Words and colours for what otto shows about an app and its deploys.
 import type { DotState } from 'mica';
-import type { AppView, DeployStatus, Release } from './types';
+import type { AppView, Deploy, DeployStatus, Release } from './types';
 
 /** `short` is for a history row, where the app's name needs the room on a phone. */
 export const STATUS: Record<
   DeployStatus,
-  { label: string; short: string; dot: DotState; badge: string }
+  { label: string; short: string; dot: DotState; badge: 'info' | 'ok' | 'warn' | 'danger' | 'gray' }
 > = {
-  running: { label: 'Running', short: 'Running', dot: 'busy', badge: 'info' },
+  running: { label: 'Deploying', short: 'Deploying', dot: 'busy', badge: 'info' },
   ok: { label: 'Deployed', short: 'Deployed', dot: 'ok', badge: 'ok' },
   rolled_back: { label: 'Rolled back by itself', short: 'Rolled back', dot: 'warn', badge: 'warn' },
   broken: {
@@ -94,4 +94,41 @@ export function whatBuildingDoes(app: AppView): string {
 /** Whether Deploy latest has anything to do. */
 export function canDeployLatest(app: AppView): boolean {
   return !!app.latest && app.current !== app.latest.tag && !builtNewer(app);
+}
+
+/** Whether a release is older than what runs, so putting it live is a rollback. */
+export function isBefore(app: AppView, release: Release): boolean {
+  if (!app.current) return false;
+  const [at, now] = [release.tag, app.current].map((tag) => app.releases.findIndex((r) => r.tag === tag));
+  if (now! >= 0) return at! > now!;
+  return !!app.built_at && isOlder(release, app.built_at);
+}
+
+/** What a deploy that didn't work means, for the top of its page. */
+export function whatWentWrong(d: Deploy): { title: string; text: string } | null {
+  const before = d.previous ? shortTag(d.previous) : 'what it ran before';
+  switch (d.status) {
+    case 'rolled_back':
+      return {
+        title: `${d.app} is running ${before} again`,
+        text: "The new build didn't come up, so otto put the old one back. The reason is near the end of the log.",
+      };
+    case 'broken':
+      return {
+        title: `Look at ${d.app} on the server now`,
+        text: `The new build didn't come up, and putting ${before} back failed too. The end of the log says where it stopped.`,
+      };
+    case 'refused':
+      return { title: 'Nothing changed', text: 'The install stopped before it touched anything. The log says why.' };
+    case 'build_failed':
+      return { title: 'Nothing changed', text: `The build failed, so ${d.app} is as it was. The log says why.` };
+    case 'failed':
+    case 'interrupted':
+      return {
+        title: `Check ${d.app} on the server`,
+        text: "otto didn't hear how this one ended. The log has what it saw.",
+      };
+    default:
+      return null;
+  }
 }

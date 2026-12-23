@@ -10,13 +10,12 @@
     /** Another deploy is running, so nothing can start. */
     busy: boolean;
     refreshing: boolean;
-    ondeploy: (app: AppView, release: Release, kind: 'deploy' | 'rollback') => void;
+    ondeploy: (app: AppView, release: Release) => void;
     onbuild: (app: AppView) => void;
     onrefresh: (app: AppView) => void;
-    onopen: (id: number) => void;
   }
 
-  let { app, busy, refreshing, ondeploy, onbuild, onrefresh, onopen }: Props = $props();
+  let { app, busy, refreshing, ondeploy, onbuild, onrefresh }: Props = $props();
 
   const stand = $derived(standing(app));
   const back = $derived(rollbackTarget(app));
@@ -58,7 +57,7 @@
 
   <div class="actions">
     {#if app.latest && canDeployLatest(app)}
-      <Button variant="primary" disabled={busy} onclick={() => ondeploy(app, app.latest!, 'deploy')}>
+      <Button variant="primary" disabled={busy} onclick={() => ondeploy(app, app.latest!)}>
         Deploy {shortTag(app.latest.tag)}
       </Button>
     {/if}
@@ -66,7 +65,7 @@
       <Button disabled={busy} onclick={() => onbuild(app)}>Build and deploy</Button>
     {/if}
     {#if back}
-      <Button disabled={busy} onclick={() => ondeploy(app, back, 'rollback')}>
+      <Button disabled={busy} onclick={() => ondeploy(app, back)}>
         Roll back to {shortTag(back.tag)}
       </Button>
     {/if}
@@ -75,7 +74,7 @@
       Check GitHub
     </Button>
     {#if last}
-      <Button variant="ghost" onclick={() => onopen(last.id)}>View log</Button>
+      <Button variant="ghost" href="/deploys/{last.id}">View log</Button>
     {/if}
   </div>
 </Card>
