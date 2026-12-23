@@ -1,129 +1,53 @@
 <script lang="ts">
-  // One app: what runs on the server, the newest build, and the buttons
-  // that change it.
-  import { Badge, Button, Card, Icon, RelativeTime, StatusDot } from 'mica';
-  import { canDeployLatest, rollbackTarget, shortTag, standing, STATUS } from '../lib/status';
-  import type { AppView, Release } from '../lib/types';
+  // One app on Overview: where it stands, and the one thing to do about it.
+  import { AppMark, Button, Icon, ListRow } from 'mica';
+  import type { Otto } from '../lib/otto.svelte';
+  import { shortTag, standing, STATUS, wentWrong } from '../lib/status';
+  import type { AppView } from '../lib/types';
+  import { momentText } from '../lib/when';
 
-  interface Props {
-    app: AppView;
-    /** Another deploy is running, so nothing can start. */
-    busy: boolean;
-    refreshing: boolean;
-    ondeploy: (app: AppView, release: Release) => void;
-    onbuild: (app: AppView) => void;
-    onrefresh: (app: AppView) => void;
-  }
-
-  let { app, busy, refreshing, ondeploy, onbuild, onrefresh }: Props = $props();
-
-  const stand = $derived(standing(app));
-  const back = $derived(rollbackTarget(app));
+  let { otto, app }: { otto: Otto; app: AppView } = $props();
+  const { group, label } = $derived(standing(app));
   const last = $derived(app.last_deploy);
+  const wrong = $derived(wentWrong(app));
+  const noToken = $derived(app.private && !app.token_saved);
 </script>
 
-<Card label={app.name}>
-  <div class="head">
-    <h2><a href="/apps/{app.name}">{app.name}</a></h2>
-    <Badge color={stand.color}>{stand.label}</Badge>
-  </div>
-
-  <dl>
-    <dt>Running</dt>
-    <dd class:mono={!!app.current}>{app.current ? shortTag(app.current) : 'Not known yet'}</dd>
-    <dt>Newest build</dt>
-    <dd>
-      {#if app.latest}
-        <span class="mono">{shortTag(app.latest.tag)}</span>
-        {#if app.latest.title !== app.latest.tag}<span class="title">{app.latest.title}</span>{/if}
-        {#if app.latest.published_at}<span class="when"><RelativeTime value={app.latest.published_at} /></span>{/if}
-      {:else}
-        None on GitHub yet
-      {/if}
-    </dd>
-    {#if last}
-      <dt>Last deploy</dt>
-      <dd>
-        <StatusDot state={STATUS[last.status].dot} label={STATUS[last.status].label} live={last.status === 'running'} />
-        <span class="mono">{shortTag(last.release)}</span>
-        <span class="when"><RelativeTime value={last.started_at} /></span>
-      </dd>
+<ListRow class="wraps" href={group === 'now' && last ? `/deploys/${last.id}` : `/apps/${app.name}`}>
+  {#snippet leading()}<AppMark name={app.name} decorative />{/snippet}
+  {app.name}
+  {#snippet description()}
+    {#if group === 'now' && last}
+      <span class="mono">{shortTag(last.release)}</span> is going in
+    {:else if noToken}
+      otto can't read it without a token of its own
+    {:else if wrong?.status === 'rolled_back' && app.current}
+      <span class="mono">{shortTag(wrong.release)}</span> didn't start, so <span class="mono">{shortTag(app.current)}</span> is back
+    {:else if wrong}
+      <span class="mono">{shortTag(wrong.release)}</span>: {STATUS[wrong.status].label.toLowerCase()}
+    {:else if app.check_error}
+      {app.check_error}
+    {:else if group === 'ready' && app.latest}
+      <span class="mono">{shortTag(app.latest.tag)}</span>
+      {#if app.latest.title !== app.latest.tag}{app.latest.title}{/if}
+    {:else if label === 'Not built yet'}
+      No release yet, and the server can build it
+    {:else if app.current}
+      <span class="mono">{shortTag(app.current)}</span>
+      {#if last?.status === 'ok' && last.release === app.current}since {momentText(last.finished_at ?? last.started_at, otto.now)}{/if}
+    {:else}
+      No release on GitHub yet
     {/if}
-  </dl>
-
-  {#if app.check_error}
-    <p class="problem">{app.check_error}</p>
-  {/if}
-
-  <div class="actions">
-    {#if app.latest && canDeployLatest(app)}
-      <Button variant="primary" disabled={busy} onclick={() => ondeploy(app, app.latest!)}>
-        Deploy {shortTag(app.latest.tag)}
-      </Button>
+  {/snippet}
+  {#snippet end()}
+    {#if wrong && !noToken}
+      <Button size="sm" href="/deploys/{wrong.id}">See why</Button>
+    {:else if group === 'ready' && app.latest}
+      <Button size="sm" disabled={!!otto.running} onclick={() => otto.ask(app, app.latest)}>Deploy</Button>
+    {:else if label === 'Not built yet'}
+      <Button size="sm" disabled={!!otto.running} onclick={() => otto.ask(app, null)}>Build</Button>
+    {:else}
+      <Icon name="chevron-right" />
     {/if}
-    {#if app.can_build}
-      <Button disabled={busy} onclick={() => onbuild(app)}>Build and deploy</Button>
-    {/if}
-    {#if back}
-      <Button disabled={busy} onclick={() => ondeploy(app, back)}>
-        Roll back to {shortTag(back.tag)}
-      </Button>
-    {/if}
-    <Button variant="ghost" loading={refreshing} onclick={() => onrefresh(app)}>
-      {#snippet icon()}<Icon name="refresh" />{/snippet}
-      Check GitHub
-    </Button>
-    {#if last}
-      <Button variant="ghost" href="/deploys/{last.id}">View log</Button>
-    {/if}
-  </div>
-</Card>
-
-<style>
-  .head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--mica-space-1) var(--mica-space-3);
-  }
-  h2 {
-    font: var(--mica-type-title-large);
-    letter-spacing: var(--mica-tracking-title-large);
-  }
-  dl {
-    display: grid;
-    grid-template-columns: max-content 1fr;
-    gap: var(--mica-space-2) var(--mica-space-4);
-  }
-  dt {
-    color: var(--mica-on-surface-variant);
-  }
-  dd {
-    margin: 0;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--mica-space-2);
-    min-width: 0;
-  }
-  .mono {
-    font-family: var(--mica-font-mono);
-    letter-spacing: 0;
-  }
-  .title {
-    color: var(--mica-on-surface-variant);
-    overflow-wrap: anywhere;
-  }
-  .when {
-    color: var(--mica-on-surface-variant);
-  }
-  .problem {
-    color: var(--mica-on-surface-variant);
-  }
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--mica-space-2);
-  }
-</style>
+  {/snippet}
+</ListRow>

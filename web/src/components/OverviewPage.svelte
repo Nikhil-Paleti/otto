@@ -1,32 +1,22 @@
 <script lang="ts">
-  // Each app with its Deploy and Rollback buttons, and the newest deploys underneath.
-  import { Button, ListGroup, PageHeader, toast } from 'mica';
-  import { api } from '../lib/api';
+  // Every app, grouped by what it needs from him, and the newest deploys.
+  import { Button, ListGroup, PageHeader } from 'mica';
   import type { Otto } from '../lib/otto.svelte';
-  import type { AppView } from '../lib/types';
+  import { standing, type Group } from '../lib/status';
   import AppCard from './AppCard.svelte';
   import DeployRow from './DeployRow.svelte';
   import GithubToken from './GithubToken.svelte';
 
   let { otto }: { otto: Otto } = $props();
-  const apps = $derived(otto.apps ?? []);
-  const newest = $derived(otto.deploys.slice(0, 3));
+
+  const GROUPS: { group: Group; title: string; counted: boolean }[] = [
+    { group: 'now', title: 'Deploying now', counted: false },
+    { group: 'look', title: 'Needs a look', counted: true },
+    { group: 'ready', title: 'Ready to deploy', counted: true },
+    { group: 'ok', title: 'Up to date', counted: true },
+  ];
   const signOutUrl = $derived(otto.config?.sign_out_url);
-
-  let refreshing = $state<string | null>(null);
-
-  async function refresh(app: AppView) {
-    refreshing = app.name;
-    try {
-      const fresh = await api.refresh(app.name);
-      otto.put(fresh);
-      if (fresh.check_error) toast(fresh.check_error, { tone: 'problem' });
-    } catch (e) {
-      otto.complain(e);
-    } finally {
-      refreshing = null;
-    }
-  }
+  const newest = $derived(otto.deploys.slice(0, 3));
 </script>
 
 <main class="otto-page" aria-label="Overview">
@@ -35,21 +25,23 @@
       {#if signOutUrl}<Button variant="ghost" href={signOutUrl}>Sign out</Button>{/if}
     {/snippet}
   </PageHeader>
-
   <div class="otto-body">
-    {#each apps as app (app.name)}
-      <AppCard {app} busy={!!otto.running} refreshing={refreshing === app.name} ondeploy={(a, release) => otto.ask(a, release)} onbuild={(a) => otto.ask(a, null)} onrefresh={refresh} />
+    {#each GROUPS as { group, title, counted } (group)}
+      {@const apps = (otto.apps ?? []).filter((a) => standing(a).group === group)}
+      {#if apps.length}
+        <ListGroup {title} count={counted ? apps.length : undefined} collapsible={false}>
+          {#each apps as app (app.name)}<AppCard {otto} {app} />{/each}
+        </ListGroup>
+      {/if}
     {/each}
-
-    {#each apps.filter((a) => a.private) as app (app.name)}
-      <GithubToken {app} onchange={() => otto.load()} />
-    {/each}
-
     {#if newest.length}
       <ListGroup title="Latest deploys" collapsible={false}>
         {#snippet actions()}<Button variant="ghost" size="sm" href="/deploys">See all</Button>{/snippet}
         {#each newest as deploy (deploy.id)}<DeployRow {otto} {deploy} day />{/each}
       </ListGroup>
     {/if}
+    {#each (otto.apps ?? []).filter((a) => a.private) as app (app.name)}
+      <GithubToken {app} onchange={() => otto.load()} />
+    {/each}
   </div>
 </main>
