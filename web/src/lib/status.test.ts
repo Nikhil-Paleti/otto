@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canDeployLatest, isBefore, rollbackTarget, shortTag, standing, whatHappens, whatWentWrong } from './status';
+import { canDeployLatest, isBefore, newerBuilds, rollbackTarget, shortTag, standing, whatHappens, whatWentWrong } from './status';
 import type { AppView, Deploy, DeployKind, DeployStatus, Release } from './types';
 
 const rel = (tag: string): Release => ({ tag, title: tag, published_at: null, url: '', site: false });
@@ -41,13 +41,41 @@ describe('status', () => {
     expect(shortTag('main-90aac0b')).toBe('main-90aac0b');
   });
 
-  it('says where an app stands', () => {
-    expect(standing(app(null, [])).label).toBe('No releases yet');
-    expect(standing(app(null, ['main-bbbbbbb'])).label).toBe('Running version not known yet');
-    expect(standing(app('main-bbbbbbb', ['main-bbbbbbb'])).label).toBe('Up to date');
-    expect(standing(app('main-aaaaaaa', ['main-bbbbbbb', 'main-aaaaaaa'])).label).toBe(
-      'Update ready',
-    );
+  it('says where an app stands, and which group that puts it in', () => {
+    const where = (a: AppView) => [standing(a).label, standing(a).group];
+    expect(where(app(null, []))).toEqual(['No releases yet', 'look']);
+    expect(where({ ...app(null, []), can_build: true })).toEqual(['Not built yet', 'ready']);
+    expect(where(app(null, ['main-bbbbbbb']))).toEqual(['Not known yet', 'ready']);
+    expect(where(app('main-bbbbbbb', ['main-bbbbbbb']))).toEqual(['Up to date', 'ok']);
+    const old = app('main-aaaaaaa', ['main-bbbbbbb', 'main-aaaaaaa']);
+    expect(where(old)).toEqual(['Update ready', 'ready']);
+    expect(where({ ...old, last_deploy: deploy('running', 'main-bbbbbbb') })).toEqual(['Deploying', 'now']);
+    expect(where({ ...old, check_error: 'no' })).toEqual(["Can't check GitHub", 'look']);
+    expect(where({ ...old, private: true, check_error: 'no' })).toEqual(['Needs a token', 'look']);
+    expect(where({ ...old, private: true, token_saved: true })).toEqual(['Update ready', 'ready']);
+  });
+
+  it('asks for a look after a deploy went wrong, until a newer build is out', () => {
+    const a = app('main-aaaaaaa', ['main-bbbbbbb', 'main-aaaaaaa']);
+    a.last_deploy = deploy('rolled_back', 'main-bbbbbbb');
+    expect(standing(a)).toEqual({ label: 'Rolled back', color: 'warn', group: 'look' });
+
+    const newer = rel('main-ccccccc');
+    newer.published_at = '2026-12-22T07:00:00Z';
+    a.releases = [newer, ...a.releases];
+    a.latest = newer;
+    expect(standing(a).label).toBe('Update ready');
+    // But not while it may be down.
+    a.last_deploy = deploy('broken', 'main-bbbbbbb');
+    expect(standing(a)).toMatchObject({ color: 'danger', group: 'look' });
+
+    // A rollback that didn't take leaves it as it was.
+    const same = app('main-bbbbbbb', ['main-bbbbbbb', 'main-aaaaaaa']);
+    same.last_deploy = deploy('rolled_back', 'main-aaaaaaa', 'rollback');
+    expect(standing(same).label).toBe('Up to date');
+    // A build that failed has no release to be newer than.
+    const site = { ...app(null, []), can_build: true, last_deploy: deploy('build_failed', 'main-ddddddd', 'build') };
+    expect(standing(site)).toMatchObject({ label: 'Build failed', group: 'look' });
   });
 
   it('rolls back to the release before the one that runs', () => {
@@ -58,42 +86,34 @@ describe('status', () => {
     expect(rollbackTarget(app('main-zzzzzzz', ['main-bbbbbbb']))).toBeNull();
   });
 
+  it('tells a rollback from a deploy, and counts the newer builds', () => {
+    const a = app('main-bbbbbbb', ['main-ddddddd', 'main-ccccccc', 'main-bbbbbbb', 'main-aaaaaaa']);
+    expect(a.releases.map((r) => isBefore(a, r))).toEqual([false, false, false, true]);
+    expect(newerBuilds(a)).toBe(2);
+    expect(newerBuilds({ ...a, current: 'main-ddddddd' })).toBe(0);
+    expect(isBefore({ ...a, current: null }, a.releases[3]!)).toBe(false);
+    expect(isBefore({ ...a, current: 'main-zzzzzzz' }, a.releases[3]!)).toBe(false);
+  });
+
   it('knows a build from releases before and after it', () => {
     const a = app('main-ccccccc', ['main-bbbbbbb', 'main-aaaaaaa']);
     a.built_at = '2026-12-22T06:00:00Z';
     for (const r of a.releases) r.published_at = '2026-12-22T05:00:00Z';
     expect(standing(a).label).toBe('Built on the server');
     expect(canDeployLatest(a)).toBe(false);
-    expect(rollbackTarget(a)?.tag).toBe('main-bbbbbbb');
+    expect(a.releases.map((r) => isBefore(a, r))).toEqual([true, true]);
 
     a.releases[0]!.published_at = '2026-12-22T07:00:00Z';
     expect(standing(a).label).toBe('Update ready');
     expect(canDeployLatest(a)).toBe(true);
-    expect(rollbackTarget(a)?.tag).toBe('main-aaaaaaa');
-
-    const only = { ...app('main-ccccccc', []), built_at: '2026-12-22T06:00:00Z' };
-    expect(standing(only).label).toBe('Built on the server');
-    expect(rollbackTarget(only)).toBeNull();
+    expect(a.releases.map((r) => isBefore(a, r))).toEqual([false, true]);
+    expect(newerBuilds(a)).toBe(1);
   });
 
-  it('says what a deploy does to an app and to a site', () => {
-    const a = app(null, []);
-    const r = rel('main-bbbbbbb');
-    expect(whatHappens(a, r)).toContain('stops for a few seconds');
-    expect(whatHappens(a, { ...r, site: true })).toContain('Nothing stops');
-  });
-
-  it('offers Deploy latest only when it would change something', () => {
-    expect(canDeployLatest(app('main-bbbbbbb', ['main-bbbbbbb']))).toBe(false);
-    expect(canDeployLatest(app(null, ['main-bbbbbbb']))).toBe(true);
-    expect(canDeployLatest(app(null, []))).toBe(false);
-  });
-
-  it('tells a rollback from a deploy', () => {
-    const a = app('main-bbbbbbb', ['main-ddddddd', 'main-ccccccc', 'main-bbbbbbb', 'main-aaaaaaa']);
-    expect(a.releases.map((r) => isBefore(a, r))).toEqual([false, false, false, true]);
-    expect(isBefore({ ...a, current: null }, a.releases[3]!)).toBe(false);
-    expect(isBefore({ ...a, current: 'main-zzzzzzz' }, a.releases[3]!)).toBe(false);
+  it('says a site is switched over, not stopped', () => {
+    const a = app('main-aaaaaaa', ['main-bbbbbbb', 'main-aaaaaaa']);
+    expect(whatHappens(a, a.latest!)).toContain('slate stops');
+    expect(whatHappens(a, { ...a.latest!, site: true })).toContain('Nothing stops');
   });
 
   it('says what a deploy that went wrong means', () => {

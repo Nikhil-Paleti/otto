@@ -24,7 +24,7 @@
 
 <Card label={app.name}>
   <div class="head">
-    <h2>{app.name}</h2>
+    <h2><a href="/apps/{app.name}">{app.name}</a></h2>
     <Badge color={stand.color}>{stand.label}</Badge>
   </div>
 
