@@ -115,16 +115,28 @@ export function newerBuilds(app: AppView): number {
 /** What a deploy did, before its release: "slate **back to** main-90aac0b". */
 export const VERB: Record<DeployKind, string> = { deploy: 'to', rollback: 'back to', build: 'built here, to' };
 
+/** What an app that otto hasn't deployed yet still needs. */
+export function whatsLeft(app: AppView): string {
+  if (app.added === 'site') return `Not live yet. Point ${app.shown_name} at this server in your DNS settings, then deploy it.`;
+  if (app.added === 'app') return 'Not known yet. Do its first install on the server by hand, then deploy it here.';
+  return 'Not known yet. otto knows after its first deploy.';
+}
+
+/** A new site's first deploy also restarts Caddy (deploy/otto-install). */
+function joining(app: AppView): string {
+  return app.added === 'site' && !app.current ? ' This first time otto also adds it to Caddy, so every site on the server stops for a moment.' : '';
+}
+
 /** What a deploy of this release does, for the question before it starts. */
 export function whatHappens(app: AppView, release: Release): string {
   return release.site
-    ? `otto puts the new files beside the old ones, switches ${app.shown_name} over and loads its homepage. Nothing stops, and the old files go back by themselves if the homepage doesn't load.`
+    ? `otto puts the new files beside the old ones, switches ${app.shown_name} over and loads its homepage. Nothing stops, and the old files go back by themselves if the homepage doesn't load.${joining(app)}`
     : `${app.shown_name} stops for a few seconds while its binary is swapped. otto backs up the binary and database first and puts them back by itself if the new one doesn't come up healthy.`;
 }
 
 /** What building on the server does. */
 export function whatBuildingDoes(app: AppView): string {
-  return `The server builds the newest commit on ${app.shown_name}'s main branch, which takes a minute or so, then puts it live like a release. If the build fails, nothing changes.`;
+  return `The server builds the newest commit on ${app.shown_name}'s main branch, which takes a minute or so, then puts it live like a release. If the build fails, nothing changes.${joining(app)}`;
 }
 
 /** Whether Deploy latest has anything to do. */

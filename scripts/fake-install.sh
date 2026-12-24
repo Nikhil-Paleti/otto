@@ -4,13 +4,29 @@
 # OTTO_STATE_DIR (/tmp/otto-state by default), returns, and in the
 # background prints what a deploy would into the run's log, sleeping a
 # little between steps, then writes the run's result.json and the app's
-# current release. A build looks like a deploy. It changes nothing else.
+# current release. A build looks like a deploy, and what's added is written
+# down unchecked. It changes nothing else.
 #   cargo run -- --dev me --install "$PWD/scripts/fake-install.sh" --state-dir /tmp/otto-state
-[ "$1" = --build ] && shift
+state=${OTTO_STATE_DIR:-/tmp/otto-state}
+case $1 in
+--owner)
+	echo Nikhil-Paleti
+	exit
+	;;
+--add)
+	mkdir -p "$state/apps"
+	[ ! -e "$state/apps/$3" ] || {
+		echo "otto-install: otto already deploys $3" >&2
+		exit 12
+	}
+	printf 'kind=%s\nrepo=Nikhil-Paleti/%s\nat=%s\naccess=%s\n' "$2" "$4" "$5" "$6" >"$state/apps/$3"
+	exit
+	;;
+--build) shift ;;
+esac
 app=$1
 release=$2
 run=$3
-state=${OTTO_STATE_DIR:-/tmp/otto-state}
 dir="$state/runs/$run"
 mkdir -p "$state/runs"
 mkdir "$dir" 2>/dev/null || {

@@ -26,6 +26,8 @@ export class Otto {
   /** Asking GitHub about every app now. */
   checking = $state(false);
   asked = $state.raw<Asked | null>(null);
+  /** The form for a new website or app is open. */
+  adding = $state(false);
   /** The time, as of the last look. */
   now = $state(Date.now());
 

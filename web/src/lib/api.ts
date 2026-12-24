@@ -1,5 +1,5 @@
 // Calls to otto's API. Errors come back as {"error": {"code", "message"}}.
-import type { AppView, Config, Deploy, Line, Settings } from './types';
+import type { Adding, AppView, Config, Deploy, Line, NewApp, Settings } from './types';
 
 export class ApiError extends Error {
   constructor(
@@ -40,6 +40,8 @@ export const api = {
   /** Changes the settings given, and answers with all of them. */
   set: (change: Partial<Settings>) => call<Settings>('PATCH', '/api/settings', change),
   apps: () => call<AppView[]>('GET', '/api/apps'),
+  adding: () => call<Adding>('GET', '/api/adding'),
+  add: (app: NewApp) => call<AppView>('POST', '/api/apps', app),
   refresh: (app: string) => call<AppView>('POST', `/api/apps/${encodeURIComponent(app)}/refresh`),
   deploy: (app: string, release: string) =>
     call<{ id: number; kind: 'deploy' | 'rollback' }>(

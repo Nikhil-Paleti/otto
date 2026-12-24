@@ -57,8 +57,9 @@
     </ListRow>
   {/each}
   <ListRow>
-    Add an app
-    {#snippet description()}otto installs only the apps that are listed on the server, so a new one is added there.{/snippet}
+    Add a website or an app
+    {#snippet description()}From a repository on your own GitHub account.{/snippet}
+    {#snippet end()}<Button size="sm" onclick={() => (otto.adding = true)}>Add</Button>{/snippet}
   </ListRow>
 {/snippet}
 
@@ -136,7 +137,7 @@
   </ListRow>
   <ListRow>
     What agents can do
-    {#snippet description()}They can see what runs, the builds and every log. They can't deploy or roll back.{/snippet}
+    {#snippet description()}They can see what runs, the builds and every log. They can't add, deploy or roll back.{/snippet}
   </ListRow>
 {/snippet}
 

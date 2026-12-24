@@ -1,6 +1,6 @@
 <script lang="ts">
   // Every app, grouped by what it needs from him, and the newest deploys.
-  import { Button, ListGroup, PageHeader } from 'mica';
+  import { Button, Icon, ListGroup, PageHeader } from 'mica';
   import type { Otto } from '../lib/otto.svelte';
   import { standing, type Group } from '../lib/status';
   import AppCard from './AppCard.svelte';
@@ -18,7 +18,14 @@
 </script>
 
 <main class="otto-page" aria-label="Overview">
-  <PageHeader title="Overview" sticky />
+  <PageHeader title="Overview" sticky>
+    {#snippet actions()}
+      <Button disabled={!otto.apps} onclick={() => (otto.adding = true)}>
+        {#snippet icon()}<Icon name="plus" />{/snippet}
+        Add
+      </Button>
+    {/snippet}
+  </PageHeader>
   <div class="otto-body">
     {#each GROUPS as { group, title, counted } (group)}
       {@const apps = (otto.apps ?? []).filter((a) => standing(a).group === group)}
