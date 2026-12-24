@@ -16,13 +16,14 @@
 # reads that folder, so the install outlives otto, even when the app being
 # installed is otto itself.
 #
-# --build is for a site whose table entry says so (builds=1), when there's no
-# release to download: the server builds the newest commit on main itself,
-# then unpacks and switches as above. The build runs in Docker, as a user
-# with no rights on the server, with one scratch disk and limits on memory,
-# processor, processes, disk and time. It runs in two steps: npm downloads
-# the packages with the network but runs none of their code, then the site is
-# built with no network at all. The token never goes in. What comes out is
+# --build is for a site, when there's no release to download: the server
+# builds the newest commit on main itself, then unpacks and switches as
+# above. The build runs in Docker, as a user with no rights on the server,
+# with one scratch disk and limits on memory, processor, processes, disk and
+# time. It runs in two steps: npm downloads the packages with the network but
+# runs none of their code, then the site is built with no network at all, by
+# its own scripts/release.sh, or where it has none, by "npm run build", which
+# has to leave the site in dist. The token never goes in. What comes out is
 # checked like any download.
 #
 # An app with a private repository (private=1 below) is downloaded with the
@@ -167,6 +168,7 @@ look_up() { # <name>
 		done <"$ADDED/$1"
 		added=1
 		if [[ $kind == site ]]; then
+			builds=1
 			host=$at
 			live=/var/www/$host
 			sites=$live.releases
@@ -374,13 +376,16 @@ work=$(mktemp -d "$STATE/$app/download.XXXXXX")
 
 # 1. Download or build, and check, before anything changes.
 get=(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 --max-time 300)
+auth=() # what a private repository also needs
 base="https://github.com/$repo/releases/download/$release"
 api="https://api.github.com/repos/$repo/releases"
+if ((private)) || [[ ${#mode[@]} -ne 0 ]]; then
+	command -v jq >/dev/null || refuse "$app needs jq: sudo apt install jq"
+fi
 if ((private)); then
 	# The token goes to curl in a header file that only root can read. The API
 	# redirects a download to another host, and curl doesn't send the header
 	# there.
-	command -v jq >/dev/null || refuse "$app needs jq: sudo apt install jq"
 	# As otto, so a link put there leads only to what otto can read anyway;
 	# a little of it, and not for long, whatever it is.
 	read_token() { timeout 5 runuser -u "$RUN_USER" -- head -c 300 -- "$1" 2>/dev/null | tr -d '\0\n'; }
@@ -390,10 +395,11 @@ if ((private)); then
 	[[ $token =~ ^github_pat_[A-Za-z0-9_]{10,244}$ ]] || refuse "what otto saved isn't a GitHub token; save it again on its page"
 	(umask 077 && printf 'Authorization: Bearer %s\n' "$token" >"$work/auth")
 	unset token
+	auth=(-H "@$work/auth")
 fi
 if ((private)) && [[ ${#mode[@]} -eq 0 ]]; then
 	# A private release's files are only in GitHub's API, by number.
-	"${get[@]}" -H "@$work/auth" -H 'Accept: application/vnd.github+json' \
+	"${get[@]}" "${auth[@]}" -H 'Accept: application/vnd.github+json' \
 		-o "$work/release.json" "$api/tags/$release" ||
 		refuse "couldn't read the $release release of $repo; the token may have expired or not cover it"
 fi
@@ -402,7 +408,7 @@ download() {
 	if ((private)); then
 		id=$(jq -r --arg name "$1" '[.assets[] | select(.name == $name) | .id][0]' "$work/release.json")
 		[[ $id =~ ^[0-9]+$ ]] || return 1
-		"${get[@]}" -H "@$work/auth" -H 'Accept: application/octet-stream' -o "$work/$1" "$api/assets/$id"
+		"${get[@]}" "${auth[@]}" -H 'Accept: application/octet-stream' -o "$work/$1" "$api/assets/$id"
 	else
 		"${get[@]}" -o "$work/$1" "$base/$1"
 	fi
@@ -475,15 +481,15 @@ build_site() {
 	clear_build
 
 	step "Getting the newest commit on main"
-	"${get[@]}" -H "@$work/auth" -H 'Accept: application/vnd.github+json' \
+	"${get[@]}" "${auth[@]}" -H 'Accept: application/vnd.github+json' \
 		-o "$work/commit.json" "https://api.github.com/repos/$repo/commits/main" ||
-		refuse "couldn't read $repo; the token may have expired or not cover it"
+		refuse "couldn't read main's newest commit in $repo$( ((private)) && say '; the token may have expired or not cover it')"
 	commit=$(jq -r .sha "$work/commit.json")
 	[[ $commit =~ ^[0-9a-f]{40}$ ]] || refuse "GitHub didn't say what main's newest commit is"
 	[[ $commit == "${release#main-}"* ]] || refuse "main has a newer commit than $release now; build again"
 	subject=$(jq -r .commit.message "$work/commit.json" | head -n 1 | tr -cd '[:print:]' | cut -c 1-100)
 	say "$commit: $subject"
-	"${get[@]}" -H "@$work/auth" -H 'Accept: application/vnd.github+json' \
+	"${get[@]}" "${auth[@]}" -H 'Accept: application/vnd.github+json' \
 		-o "$work/source.tar.gz" "https://api.github.com/repos/$repo/tarball/$commit" ||
 		refuse "couldn't download $commit"
 	rm -f -- "$work/auth"
@@ -517,7 +523,10 @@ build_site() {
 		build_failed "couldn't install the site's packages"
 
 	step "Building the site, with no network"
-	boxed none 'cd site && scripts/release.sh pack' --env "COMMIT=$commit" ||
+	# shellcheck disable=SC2016 # $ASSET is for the shell in the container
+	boxed none 'cd site && if [[ -e scripts/release.sh ]]; then scripts/release.sh pack
+		else npm run build && mkdir -p release && tar -czf "release/$ASSET" -C dist .; fi' \
+		--env "COMMIT=$commit" --env "ASSET=$asset" ||
 		build_failed "the site didn't build"
 
 	# Nothing runs in there any more, so what's checked here can't change.
