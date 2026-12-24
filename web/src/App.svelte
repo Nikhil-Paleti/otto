@@ -3,6 +3,7 @@
   // Phone instead.
   import { Button, EmptyState, Panel, SkeletonRows, Toaster, breakpoints } from 'mica';
   import { MediaQuery } from 'svelte/reactivity';
+  import AddApp from './components/AddApp.svelte';
   import AppPage from './components/AppPage.svelte';
   import Asks from './components/Asks.svelte';
   import DeployPage from './components/DeployPage.svelte';
@@ -87,6 +88,7 @@
 {/if}
 
 <Asks {otto} />
+<AddApp {otto} />
 <Toaster />
 
 <style>

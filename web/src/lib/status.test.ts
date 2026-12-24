@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canDeployLatest, isBefore, newerBuilds, shortTag, standing, whatHappens, whatWentWrong } from './status';
+import { canDeployLatest, isBefore, newerBuilds, shortTag, standing, whatBuildingDoes, whatHappens, whatsLeft, whatWentWrong } from './status';
 import type { AppView, Deploy, DeployKind, DeployStatus, Release } from './types';
 
 const rel = (tag: string): Release => ({ tag, title: tag, published_at: null, url: '', site: false });
@@ -108,6 +108,16 @@ describe('status', () => {
     const a = app('main-aaaaaaa', ['main-bbbbbbb', 'main-aaaaaaa']);
     expect(whatHappens(a, a.latest!)).toContain('slate stops');
     expect(whatHappens(a, { ...a.latest!, site: true })).toContain('Nothing stops');
+  });
+
+  it('says what a new site or app still needs, and what its first deploy does', () => {
+    const site: AppView = { ...app(null, ['main-bbbbbbb']), shown_name: 'blog.example.com', added: 'site', can_build: true };
+    expect(whatsLeft(site)).toContain('Point blog.example.com at this server');
+    expect(whatsLeft({ ...site, added: 'app' })).toContain('first install');
+    expect(whatBuildingDoes(site)).toContain('Caddy');
+    expect(whatHappens(site, { ...rel('main-bbbbbbb'), site: true })).toContain('Caddy');
+    expect(whatBuildingDoes({ ...site, current: 'main-aaaaaaa' })).not.toContain('Caddy');
+    expect(whatBuildingDoes({ ...site, added: null })).not.toContain('Caddy');
   });
 
   it('says what a deploy that went wrong means', () => {

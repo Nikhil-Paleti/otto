@@ -4,7 +4,7 @@
   import { AppMark, Badge, Button, EmptyState, Icon, ListRow, PageHeader, RelativeTime, SegmentedControl } from 'mica';
   import { DeployList } from '../lib/deploy-list.svelte';
   import type { Otto } from '../lib/otto.svelte';
-  import { canDeployLatest, isBefore, shortTag, standing } from '../lib/status';
+  import { canDeployLatest, isBefore, shortTag, standing, whatsLeft } from '../lib/status';
   import type { AppView } from '../lib/types';
   import History from './History.svelte';
 
@@ -51,7 +51,7 @@
             <span class="mono">{shortTag(app.current)}</span>
             {#if last?.status === 'ok' && last.release === app.current}<RelativeTime value={last.finished_at ?? last.started_at} />{/if}
           {:else}
-            Not known yet. otto knows after its first deploy.
+            {whatsLeft(app)}
           {/if}
         {/snippet}
         {#snippet end()}<Badge {color}>{label}</Badge>{/snippet}

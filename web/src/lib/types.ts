@@ -65,6 +65,22 @@ export interface AppView {
   built_at: string | null;
 }
 
+/** Whose GitHub repositories can be added, or why nothing can be yet (src/adding.rs). */
+export interface Adding {
+  owner: string | null;
+  problem: string | null;
+}
+
+export interface NewApp {
+  kind: 'site' | 'app';
+  name: string;
+  /** Its name on GitHub, without the owner. */
+  repository: string;
+  /** A website's address, or the port an app answers on. */
+  at: string;
+  private: boolean;
+}
+
 export interface Config {
   sign_out_url: string | null;
 }
