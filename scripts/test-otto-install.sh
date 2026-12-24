@@ -79,7 +79,11 @@ https://nikhilpaleti.com/ | https://*.example.com/)
 "${private%/releases}"/commits/main)
 	jq -n --arg sha "$(cat "$ROOT/head")" '{$sha, commit: {message: "Bigger headline\n\nmore"}}' >"$out"
 	;;
-"${private%/releases}"/tarball/*) echo source >"$out" ;;
+https://api.github.com/repos/Nikhil-Paleti/my.blog/commits/main)
+	[[ -z $auth ]] || exit 22
+	jq -n --arg sha "$(cat "$ROOT/head")" '{$sha, commit: {message: "A post"}}' >"$out"
+	;;
+https://api.github.com/repos/*/tarball/*) echo source >"$out" ;;
 "$private"/assets/*) cp "$(sed -n "${url##*/}p" "$ROOT/files")" "$out" ;;
 https://github.com/Nikhil-Paleti/nikhil-paleti.github.io/*) exit 22 ;;
 https://github.com/*/releases/download/*)
@@ -110,7 +114,15 @@ while [[ $1 != --mount ]]; do shift; done
 cd "$(sed 's/.*src=\(.*\),dst=.*/\1/' <<<"$2")" || exit 1
 case $command in
 *"npm ci"*) mkdir site && [[ -e source.tar.gz ]] && echo "added packages" ;;
-*"release.sh pack"*) cd site && mkdir release && . "$ROOT/pack" ;;
+*"release.sh pack"*)
+	cd site && if [[ -e $ROOT/plain-site ]]; then
+		# The command itself, with an npm that leaves the site in dist.
+		npm() { echo "npm $*" && cp -r "$ROOT/dist" dist; }
+		cd .. && export -f npm && ASSET=$(grep -o 'ASSET=[^ ]*' <<<"$args" | cut -d= -f2) bash -c "$command"
+	else
+		mkdir release && . "$ROOT/pack"
+	fi
+	;;
 esac
 F
 for f in iptables mkfs.ext4 mount umount chown; do
@@ -489,6 +501,13 @@ installs "deploys the site it added" 0 blog main-aaaaaaa
 expect "from the repository it was told" 'grep -q "Nikhil-Paleti/my.blog/releases/download/main-aaaaaaa/blog.tar.gz" "$root/curl-calls"'
 expect "the live path shows it" '[[ $(cat "$blog/index.html") == "a blog" && $(cat "$root/state/blog/current") == main-aaaaaaa ]]'
 expect "the first site is as it was" "$untouched"
+new_dist "built here"
+touch "$root/plain-site"
+installs "builds a public site with npm where it has no script of its own" 0 --build blog main-abcdef1
+expect "the live path shows it" '[[ $(cat "$blog/index.html") == "built here" ]] && grep -q "^  npm run build" "$root/out"'
+expect "with no token near it" '! grep -q "api.github.com/repos/Nikhil-Paleti/my.blog.*auth" "$root/curl-calls"'
+rm "$root/plain-site"
+installs "doesn't build an app" 12 --build notes main-abcdef1
 installs "doesn't deploy the app before its first install" 12 notes main-aaaaaaa
 expect "it says so" 'grep -q "notes isn.t installed here yet" "$root/out"'
 rm "$root/token"
