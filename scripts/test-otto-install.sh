@@ -41,11 +41,11 @@ echo "systemctl $*" >>"$ROOT/calls"
 case $1 in
 stop) rm -f "$ROOT/running" ;;
 start)
-	cp "$ROOT/bin/slate" "$ROOT/running"
-	if grep -q migrate "$ROOT/bin/slate"; then echo migrated >>"$ROOT/data/slate.db"; fi
+	cp "$ROOT/bin/$2" "$ROOT/running"
+	if grep -q migrate "$ROOT/bin/$2"; then echo migrated >>"$ROOT/data/slate.db"; fi
 	;;
 is-active) [[ -e $ROOT/running ]] ;;
-cat) exit 0 ;;
+cat) [[ $2 =~ ^(slate|kite|otto|nginx)\.service$ || -e $ROOT/units/$2 ]] ;;
 esac
 F
 fake curl <<'F'
@@ -60,9 +60,9 @@ done
 private=https://api.github.com/repos/Nikhil-Paleti/nikhil-paleti.github.io/releases
 if [[ $url == "$private"/* && $auth != "Authorization: Bearer $TOKEN" ]]; then exit 22; fi
 case $url in
-https://nikhilpaleti.com/)
+https://nikhilpaleti.com/ | https://*.example.com/)
 	# Caddy: the live folder's homepage, unless the page says it's broken.
-	page="$ROOT/www/nikhilpaleti.com/index.html"
+	page="$ROOT/www/${url#https://}index.html"
 	if [[ -e $ROOT/caddy-down ]] || ! [[ -e $page ]] || grep -q broken "$page"; then exit 22; fi
 	cp "$page" "$out"
 	;;
@@ -135,7 +135,10 @@ sed -e "s|^export PATH=|export PATH=$root/fakebin:|" \
 	-e "s|-o root -g root ||" \
 	-e "s|/run/otto-install.lock|$root/lock|" \
 	-e "s|bin=/usr/local/bin/|bin=$root/bin/|" \
-	-e "s|db=/var/lib/[a-z]*/|db=$root/data/|" \
+	-e "s|db=/var/lib/[a-z\$1]*/|db=$root/data/|" \
+	-e "s|\"/usr/local/bin/\$1\" \"/var/lib/\$1\" \"/etc/\$1\"|\"$root/bin/\$1\" \"$root/lib/\$1\" \"$root/etc/\$1\"|" \
+	-e "s|^OWNER_FILE=.*|OWNER_FILE=$root/owner|" \
+	-e "s|/run/otto-install-add.lock|$root/add-lock|" \
 	-e "s|=/var/www/|=$root/www/|" \
 	-e "s|^TOKEN_FILE=.*|TOKEN_FILE=$root/token|" \
 	"$here/deploy/otto-install" >"$root/otto-install"
@@ -428,6 +431,131 @@ echo 'exit 2' >"$root/pack"
 reset_site
 "$root/otto-install" --build website main-abcdef1 8-1700000000 >"$root/out" 2>&1
 expect "a run says its build failed" 'grep -q "\"code\":13," "$root/state/runs/8-1700000000/result.json"'
+
+# Adding a site or an app, as otto does: through sudo, so SUDO_USER is otto.
+reset_adding() {
+	reset_site
+	rm -rf "${root:?}/units" "${root:?}/lib" "${root:?}/etc"
+	mkdir -p "$root/units" "$root/lib" "$root/etc"
+	echo Nikhil-Paleti >"$root/owner"
+}
+adding() { # <name> <exit code> <arguments...>
+	local name=$1 want=$2 got
+	SUDO_USER=${by:-otto} "$root/otto-install" --add "${@:3}" >"$root/out" 2>&1
+	got=$?
+	if [[ $got == "$want" ]]; then echo "ok   $name"; else
+		echo "FAIL $name: exit $got, wanted $want"
+		sed 's/^/     /' "$root/out"
+		failures=$((failures + 1))
+	fi
+}
+# Everything that adding could change, to see that a refusal changed nothing.
+snapshot() { find "$root/www" "$root/state" "$root/bin" ! -name '*lock' -printf '%P %y %l %s\n' | sort; }
+refuses() { # <what> <why, in the output> <arguments...>
+	local before after
+	mkdir -p "$root/state/apps"
+	before=$(snapshot)
+	adding "refuses $1" 12 "${@:3}"
+	after=$(snapshot)
+	expect "because of that" "grep -q -- '$2' '$root/out'"
+	expect "nothing changed" "$([[ $before == "$after" ]] && echo true || echo false)"
+}
+installs() { # <what> <exit code> <arguments...>
+	"$root/otto-install" "${@:3}" >"$root/out" 2>&1
+	local got=$?
+	expect "$1" "[[ $got == $2 ]]"
+}
+
+reset_adding
+"$root/otto-install" --owner >"$root/out" 2>&1
+expect "says whose repositories can be added" '[[ $(cat "$root/out") == Nikhil-Paleti ]]'
+# shellcheck disable=SC2034 # read by expect below
+blog="$root/www/blog.example.com"
+adding "adds a site" 0 site blog my.blog blog.example.com public
+expect "it writes down what it was told, with the owner from the server" \
+	'[[ $(xargs <"$root/state/apps/blog") == "kind=site repo=Nikhil-Paleti/my.blog at=blog.example.com access=public" ]]'
+expect "otto can read it" '[[ $(stat -c %a "$root/state/apps" "$root/state/apps/blog" | xargs) == "755 644" ]]'
+expect "the live path is a symlink to a page that stands in" \
+	'[[ $(readlink "$blog") == "$blog.releases/empty" ]] && grep -q "Nothing here yet" "$blog/index.html"'
+adding "adds an app" 0 app notes notes 8004 private
+expect "it makes nothing but the entry" '[[ ! -e $root/bin/notes && $(ls "$root/state/apps") == $'"'blog\nnotes'"' ]]'
+
+mkdir -p "$root/releases/main-aaaaaaa"
+new_dist "a blog"
+tar -czf "$root/releases/main-aaaaaaa/blog.tar.gz" -C "$root/dist" .
+{ printf '\177ELF\n'; echo "notes healthy"; } >"$root/releases/main-aaaaaaa/notes-x86_64-linux-musl"
+(cd "$root/releases/main-aaaaaaa" && for f in blog.tar.gz notes-x86_64-linux-musl; do sha256sum "$f" >"$f.sha256"; done)
+installs "deploys the site it added" 0 blog main-aaaaaaa
+expect "from the repository it was told" 'grep -q "Nikhil-Paleti/my.blog/releases/download/main-aaaaaaa/blog.tar.gz" "$root/curl-calls"'
+expect "the live path shows it" '[[ $(cat "$blog/index.html") == "a blog" && $(cat "$root/state/blog/current") == main-aaaaaaa ]]'
+expect "the first site is as it was" "$untouched"
+installs "doesn't deploy the app before its first install" 12 notes main-aaaaaaa
+expect "it says so" 'grep -q "notes isn.t installed here yet" "$root/out"'
+rm "$root/token"
+echo "$TOKEN" >"$root/token-notes"
+{ printf '\177ELF\n'; echo "by hand"; } >"$root/bin/notes"
+chmod 755 "$root/bin/notes"
+touch "$root/units/notes.service"
+installs "a private app needs its release from GitHub's API" 12 notes main-aaaaaaa
+expect "and says what it couldn't read" 'grep -q "release of Nikhil-Paleti/notes" "$root/out"'
+sed -i s/private/public/ "$root/state/apps/notes"
+installs "then deploys the app" 0 notes main-aaaaaaa
+expect "its program and service are its own" 'grep -q "notes healthy" "$root/bin/notes" && grep -q "systemctl stop notes" "$root/calls" && ! grep -q "stop slate" "$root/calls"'
+rm "$root/token-notes"
+
+refuses "a name that's been added" "already deploys blog" site blog other other.example.com public
+refuses "an address that's been added" "blog already uses blog.example.com" site blog2 other blog.example.com public
+refuses "a port that's been added" "notes already uses 8004" app notes2 other 8004 public
+for name in slate kite otto website; do refuses "$name, which is there from the start" "already deploys $name" site "$name" x x.example.com public; done
+refuses "the first site's address" "website already uses" site second x nikhilpaleti.com public
+refuses "slate's port" "slate already uses 8001" app notes2 x 8001 public
+for name in apps runs logs; do refuses "$name, a folder of its own" "keeps the name $name" site "$name" x x.example.com public; done
+
+# Names, repositories, addresses and ports that aren't.
+for name in '' .. . ../x a/b 'a b' 'a;id' '$(id)' A -a 9a a.b "a
+b" a_b "$(printf 'a%.0s' {1..33})"; do
+	refuses "the name '$name'" "can.t be a name" site "$name" x x.example.com public
+done
+for repository in '' .. ../x someone/else Nikhil-Paleti/x 'x y' 'x?y' 'x#y' -x https://github.com/a/b "x
+y"; do
+	refuses "the repository '$repository'" "isn.t the name of a GitHub repository" site newer "$repository" x.example.com public
+done
+for address in '' localhost .. ../etc x..example.com .example.com x.example.com/ x.example.com:80 'x.example.com {' '*.example.com' \
+	X.example.com -x.example.com x.example.c0m 127.0.0.1 "x.example.com
+y"; do
+	refuses "the address '$address'" "isn.t a web address" site newer x "$address" public
+done
+for port in '' 0 80 1023 65536 99999 8004x 08004 -8004 '8004+1' 'a[$(id)]'; do
+	refuses "the port '$port'" "isn.t a port" app newer x "$port" public
+done
+refuses "an unknown kind" "add a site or an app" script newer x 8005 public
+refuses "an unknown access" "say public or private" site newer x x.example.com 1
+refuses "too few arguments" "^otto-install: usage" site newer x x.example.com
+refuses "too many arguments" "^otto-install: usage" site newer x x.example.com public Someone-Else
+
+# What the server already has.
+refuses "the name of a program" "/ls is already on this server" app ls x 8005 public
+refuses "the name of a service" "the nginx service is already" app nginx x 8005 public
+refuses "the name of a user" "the user nobody is already" app nobody x 8005 public
+for there in bin lib etc state; do
+	mkdir -p "$root/$there/newer"
+	refuses "a name with something in $there" "$there/newer is already on this server" app newer x 8005 public
+	rmdir "$root/$there/newer"
+done
+ln -s /nowhere "$root/bin/newer"
+refuses "a name that's a dangling link" "bin/newer is already on this server" app newer x 8005 public
+by=nikhil adding "but by hand, an app that's already there can be added" 0 app newer x 8005 public
+expect "and it's left as it is" '[[ $(readlink "$root/bin/newer") == /nowhere ]]'
+mkdir "$root/www/taken.example.com" "$root/www/taken2.example.com.releases"
+by=nikhil refuses "an address whose folder is there, even by hand" "taken.example.com is already" site third x taken.example.com public
+refuses "an address whose releases folder is there" "taken2.example.com.releases is already" site third x taken2.example.com public
+
+rm "$root/owner"
+refuses "anything until the server says whose repositories" "doesn.t say whose" site third x third.example.com public
+for owner in '' a/b '../x' 'a b'; do
+	echo "$owner" >"$root/owner"
+	refuses "the owner '$owner'" "doesn.t say whose" site third x third.example.com public
+done
 
 echo
 if ((failures)); then
