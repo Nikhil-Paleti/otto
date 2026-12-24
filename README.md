@@ -48,8 +48,13 @@ to it, checks the homepage and switches back if it doesn't load. When
 there's no release, Build and deploy has the server build the newest commit
 itself, in a closed-off container.
 
-Config, secrets, Caddy and anything a release needs changed by hand are
-never part of a deploy.
+**Add** on otto's page takes a new website or app from your own GitHub
+account. The script checks what otto sends, works out every path itself and
+keeps the list where otto can only read it. A website's first deploy also
+puts it in Caddy; an app's first install is by hand.
+
+Apart from that, config, secrets, Caddy and anything a release needs changed
+by hand are never part of a deploy.
 
 ## Setting it up
 
