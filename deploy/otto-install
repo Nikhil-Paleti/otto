@@ -55,6 +55,12 @@
 # it, and fetch the homepage. If the homepage isn't the new one, the symlink
 # goes back to the old folder.
 #
+# The first deploy of a site that --add set up also has Caddy serve it. This
+# writes one file for the site in $CADDY_SITES, always the same but for the
+# address, which Caddy's own settings take in with one line written by hand.
+# Then Caddy starts again, which every site here notices for a moment. If the
+# address doesn't load after that, the file goes and Caddy is as before.
+#
 # Exit codes, which otto shows (with a <run>, the code is in result.json;
 # the command itself exits 0 once the unit has started, or 12):
 #   0   installed and healthy
@@ -66,8 +72,9 @@
 # Install as root, owned by root, not writable by anyone else:
 #   sudo install -o root -g root -m 755 otto-install /usr/local/sbin/otto-install
 #
-# A deploy never touches config, secrets, Caddy or migrations/ files: a release
-# that needs a config change is still a deploy by hand.
+# Apart from that, a deploy never touches config, secrets, Caddy or
+# migrations/ files: a release that needs a config change is still a deploy by
+# hand.
 
 set -uo pipefail
 umask 022
@@ -81,6 +88,9 @@ STATE=/var/lib/otto-install
 ADDED=$STATE/apps
 # The one GitHub account whose repositories can be added, written by hand.
 OWNER_FILE=/etc/otto/github-owner
+# Caddy's settings, and the folder with a file for each site added.
+CADDYFILE=/etc/caddy/Caddyfile
+CADDY_SITES=/etc/caddy/otto
 # Where otto keeps GitHub tokens for private repositories: each app's own is
 # in this name with -<app> after it, and website without one uses this file.
 TOKEN_FILE=/var/lib/otto/github-token
@@ -104,6 +114,8 @@ BOX=otto-build
 BRIDGE=otto-build0
 # Seconds to wait for /healthz after a start, or for a site's homepage.
 HEALTH_WAIT=30
+# The same the first time a site is served, when Caddy gets its certificate.
+CERTIFICATE_WAIT=120
 # The user otto runs as, and the group that may read a run's folder: its own.
 RUN_USER=otto
 RUN_GROUP=otto
@@ -195,6 +207,34 @@ read_owner() {
 		refuse "$OWNER_FILE doesn't say whose GitHub repositories otto may add yet; write it there (docs/setup.md in otto)"
 }
 
+# Caddy's settings as it reads them, as JSON. This only reads. They can name
+# variables, like {$NAME}: those, and no others, come from the running Caddy.
+# What this prints can hold secrets, so it goes nowhere but caddy_serves.
+caddy_settings() (
+	pid=$(systemctl show --property=MainPID --value caddy 2>/dev/null)
+	named=$(grep -oE '\{\$[A-Za-z_][A-Za-z0-9_]*' "$CADDYFILE")
+	if [[ -n $named && $pid =~ ^[1-9][0-9]*$ ]]; then
+		while IFS= read -r -d '' pair; do
+			if grep -qxF -- "{\$${pair%%=*}" <<<"$named"; then export "${pair?}"; fi
+		done <"/proc/$pid/environ"
+	fi
+	caddy adapt --config "$CADDYFILE" 2>/dev/null
+)
+caddy_serves() { # <address>, with Caddy's settings coming in
+	jq -e --arg host "$1" 'any(.. | objects | .host? | arrays | .[]; . == $host)' >/dev/null
+}
+
+# Refuses unless Caddy could take in a new site at this address.
+check_caddy() { # <address>
+	local settings
+	command -v jq >/dev/null || refuse "a site needs jq: sudo apt install jq"
+	grep -qE "^import $CADDY_SITES/\\*\\.caddy[[:space:]]*\$" "$CADDYFILE" 2>/dev/null ||
+		refuse "Caddy doesn't take in otto's sites yet; add this line at the end of $CADDYFILE: import $CADDY_SITES/*.caddy"
+	settings=$(caddy_settings) ||
+		refuse "Caddy can't read its own settings; to see why, run on the server: sudo caddy adapt --config $CADDYFILE"
+	if caddy_serves "$1" <<<"$settings"; then refuse "Caddy already serves $1"; fi
+}
+
 # Says what on this server already goes by a name, if anything does.
 has_name() { # <name>
 	local path
@@ -246,6 +286,7 @@ add() { # site|app <name> <repository> <address or port> public|private
 		for there in "$live" "$sites"; do
 			[[ ! -e $there && ! -L $there ]] || refuse "$there is already on this server, so otto can't add $at"
 		done
+		check_caddy "$at"
 	fi
 	# From here on, whatever fails takes away what was made.
 	if ! {
@@ -332,13 +373,16 @@ tee_pid=$!
 work=
 fresh=
 building=
-# On any exit: drop the download and a site's folder that didn't go live, let tee write the last lines, then tell
+joining=
+# On any exit: drop the download, a site's folder that didn't go live and a
+# file for Caddy that didn't work, let tee write the last lines, then tell
 # otto how it ended. result.json appears in one step, after the log is
 # complete, so otto never reads half of either.
 # shellcheck disable=SC2329 # run by the EXIT trap
 finish() {
 	local code=$?
 	[[ -n $building ]] && clear_build
+	[[ -n $joining ]] && rm -f -- "$joining"
 	[[ -n $work ]] && rm -rf -- "$work"
 	[[ -n $fresh && $(readlink "$live") != "$fresh" ]] && rm -rf -- "$fresh"
 	exec >&- 2>&-
@@ -361,6 +405,13 @@ flock -n 9 || refuse "another install is running"
 if [[ $kind == site ]]; then
 	[[ -L $live && -d $live && -d $sites ]] ||
 		refuse "$live isn't a symlink into $sites yet; do that step by hand first (docs/setup.md in otto)"
+	# A site from --add isn't in Caddy until its first deploy.
+	in_caddy=$CADDY_SITES/$app.caddy
+	if [[ -n $added && ! -e $in_caddy ]]; then
+		check_caddy "$host"
+		getent ahosts "$host" >/dev/null ||
+			refuse "$host has no DNS record yet; point it at this server, then deploy again"
+	fi
 else
 	[[ -x $bin ]] || refuse "$app isn't installed here yet; do its first install by hand (docs/setup.md in otto)"
 	systemctl cat "$service.service" >/dev/null 2>&1 || refuse "there's no $service service"
@@ -594,10 +645,10 @@ check_archive() {
 }
 
 # Whether Caddy, on this machine, answers the homepage with exactly the
-# index.html in folder $1.
+# index.html in folder $1, within $2 seconds.
 serves() {
 	local i
-	for ((i = 0; i < HEALTH_WAIT; i++)); do
+	for ((i = 0; i < ${2:-HEALTH_WAIT}; i++)); do
 		if curl -fsS --max-time 5 --resolve "$host:443:127.0.0.1" -o "$work/homepage" "https://$host/" 2>"$work/why" &&
 			cmp -s "$work/homepage" "$1/index.html"; then
 			return 0
@@ -611,6 +662,46 @@ serves() {
 # Points the live path at folder $1 in one step, so no request finds it missing.
 point_at() {
 	ln -sfn -- "$1" "$live.otto-new" && mv -fT -- "$live.otto-new" "$live"
+}
+
+# A Caddy with its admin endpoint off can't reload, only restart.
+restart_caddy() { systemctl reload caddy 2>/dev/null || systemctl restart caddy; }
+
+# Has Caddy serve a site that --add set up, still with the page that stands
+# in for it, so nothing of the site is live until that works.
+join_caddy() {
+	local settings
+	step "Adding $host to Caddy"
+	joining=$in_caddy
+	install -d -m 755 "$CADDY_SITES" || refuse "couldn't make $CADDY_SITES"
+	cat >"$in_caddy" <<END || refuse "couldn't write $in_caddy"
+# Written by otto-install for $app.
+$host {
+	root * $live
+	encode zstd gzip
+	file_server
+	handle_errors {
+		rewrite * /{err.status_code}.html
+		file_server
+	}
+}
+END
+	settings=$(caddy_settings) || refuse "Caddy can't read $in_caddy"
+	caddy_serves "$host" <<<"$settings" || refuse "Caddy doesn't take in $in_caddy"
+	if restart_caddy; then
+		step "Waiting for https://$host/ and its certificate"
+		if serves "$live" "$CERTIFICATE_WAIT"; then
+			joining=
+			return
+		fi
+	fi
+	step "Taking $host out of Caddy again"
+	rm -f -- "$in_caddy"
+	restart_caddy || {
+		say "otto-install: CADDY DIDN'T COME BACK, so no site here loads. Look now: systemctl status caddy"
+		exit 11
+	}
+	refuse "https://$host/ doesn't load here; check that its DNS record points at this server"
 }
 
 install_site() {
@@ -631,6 +722,7 @@ install_site() {
 	find "$fresh" -type f -exec chmod 644 {} + || refuse "couldn't set the files' permissions"
 	[[ -s $fresh/index.html ]] || refuse "the archive has no index.html"
 
+	[[ -z $added || -e $in_caddy ]] || join_caddy
 	step "Switching $live to $release"
 	local why="couldn't switch $live"
 	if point_at "$fresh"; then

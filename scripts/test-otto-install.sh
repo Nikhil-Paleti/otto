@@ -45,9 +45,28 @@ start)
 	if grep -q migrate "$ROOT/bin/$2"; then echo migrated >>"$ROOT/data/slate.db"; fi
 	;;
 is-active) [[ -e $ROOT/running ]] ;;
+show) echo 0 ;;
+reload) exit 1 ;; # this Caddy can only restart
+restart)
+	rm -f "$ROOT/serving"
+	[[ ! -e $ROOT/caddy-breaks || -z $(ls "$ROOT/caddy/otto" 2>/dev/null) ]] && caddy adapt >"$ROOT/serving"
+	;;
 cat) [[ $2 =~ ^(slate|kite|otto)\.service$ || -e $ROOT/units/$2 ]] ;;
 esac
 F
+# caddy: its settings, as far as the script looks at them.
+fake caddy <<'F'
+#!/bin/bash
+echo "caddy $*" >>"$ROOT/caddy-calls"
+[[ ! -e $ROOT/caddy-cant-read ]] || exit 1
+{
+	echo nikhilpaleti.com
+	echo slate.example.com
+	[[ -e $ROOT/caddy-ignores ]] || grep -hoE '^[a-z0-9.-]+ \{' "$ROOT"/caddy/otto/*.caddy 2>/dev/null | cut -d' ' -f1
+} | jq -R '{match: [{host: [.]}], headers: {host: "text"}}' | jq -s '{apps: {http: {routes: .}}}'
+F
+fake getent <<<'#!/bin/bash
+[[ $2 != nowhere.example.com ]]'
 fake curl <<'F'
 #!/bin/bash
 echo "curl $*" >>"$ROOT/curl-calls"
@@ -63,6 +82,8 @@ case $url in
 https://nikhilpaleti.com/ | https://*.example.com/)
 	# Caddy: the live folder's homepage, unless the page says it's broken.
 	page="$ROOT/www/${url#https://}index.html"
+	host=${url#https://}
+	if [[ $host != nikhilpaleti.com/ ]] && ! grep -qF "\"${host%/}\"" "$ROOT/serving"; then exit 35; fi
 	if [[ -e $ROOT/caddy-down ]] || ! [[ -e $page ]] || grep -q broken "$page"; then exit 22; fi
 	cp "$page" "$out"
 	;;
@@ -149,6 +170,8 @@ sed -e "s|^export PATH=|export PATH=$root/fakebin:|" \
 	-e "s|bin=/usr/local/bin/|bin=$root/bin/|" \
 	-e "s|db=/var/lib/[a-z\$1]*/|db=$root/data/|" \
 	-e "s|\"/usr/local/bin/\$1\" \"/var/lib/\$1\" \"/etc/\$1\"|\"$root/bin/\$1\" \"$root/lib/\$1\" \"$root/etc/\$1\"|" \
+	-e "s|/etc/caddy|$root/caddy|" \
+	-e "s|^CERTIFICATE_WAIT=.*|CERTIFICATE_WAIT=2|" \
 	-e "s|^OWNER_FILE=.*|OWNER_FILE=$root/owner|" \
 	-e "s|/run/otto-install-add.lock|$root/add-lock|" \
 	-e "s|=/var/www/|=$root/www/|" \
@@ -447,8 +470,9 @@ expect "a run says its build failed" 'grep -q "\"code\":13," "$root/state/runs/8
 # Adding a site or an app, as otto does: through sudo, so SUDO_USER is otto.
 reset_adding() {
 	reset_site
-	rm -rf "${root:?}/units" "${root:?}/lib" "${root:?}/etc"
-	mkdir -p "$root/units" "$root/lib" "$root/etc"
+	rm -rf "${root:?}/units" "${root:?}/lib" "${root:?}/etc" "${root:?}/caddy" "${root:?}/serving"
+	mkdir -p "$root/units" "$root/lib" "$root/etc" "$root/caddy"
+	printf 'nikhilpaleti.com {\n}\nimport %s/caddy/otto/*.caddy\n' "$root" >"$root/caddy/Caddyfile"
 	echo Nikhil-Paleti >"$root/owner"
 }
 adding() { # <name> <exit code> <arguments...>
@@ -497,7 +521,13 @@ new_dist "a blog"
 tar -czf "$root/releases/main-aaaaaaa/blog.tar.gz" -C "$root/dist" .
 { printf '\177ELF\n'; echo "notes healthy"; } >"$root/releases/main-aaaaaaa/notes-x86_64-linux-musl"
 (cd "$root/releases/main-aaaaaaa" && for f in blog.tar.gz notes-x86_64-linux-musl; do sha256sum "$f" >"$f.sha256"; done)
+expect "Caddy doesn't have the site yet" '[[ ! -e $root/caddy/otto/blog.caddy ]]'
 installs "deploys the site it added" 0 blog main-aaaaaaa
+expect "Caddy has it now, and started again once" \
+	'grep -qx "blog.example.com {" "$root/caddy/otto/blog.caddy" && grep -qx "	root \* $blog" "$root/caddy/otto/blog.caddy" && [[ $(grep -c "restart caddy" "$root/calls") == 1 ]]'
+sleep 1 # a release's folder is named by the second
+installs "deploys it again" 0 blog main-aaaaaaa
+expect "without touching Caddy" '[[ $(grep -c "restart caddy" "$root/calls") == 1 ]]'
 expect "from the repository it was told" 'grep -q "Nikhil-Paleti/my.blog/releases/download/main-aaaaaaa/blog.tar.gz" "$root/curl-calls"'
 expect "the live path shows it" '[[ $(cat "$blog/index.html") == "a blog" && $(cat "$root/state/blog/current") == main-aaaaaaa ]]'
 expect "the first site is as it was" "$untouched"
@@ -576,6 +606,46 @@ for owner in '' a/b '../x' 'a b'; do
 	echo "$owner" >"$root/owner"
 	refuses "the owner '$owner'" "doesn.t say whose" site third x third.example.com public
 done
+
+# A new site and Caddy.
+first_deploy() { # <what> <exit code>: of a site that was just added
+	installs "$1" "$2" fresh main-aaaaaaa
+	expect "the site still shows its stand-in" '[[ $(readlink "$root/www/fresh.example.com") == */empty && $(ls "$root/www/fresh.example.com.releases") == empty ]]'
+	expect "nothing is left in Caddy" '[[ ! -e $root/caddy/otto/fresh.caddy ]]'
+}
+echo Nikhil-Paleti >"$root/owner"
+cp "$root/releases/main-aaaaaaa/blog.tar.gz" "$root/releases/main-aaaaaaa/fresh.tar.gz"
+(cd "$root/releases/main-aaaaaaa" && sha256sum fresh.tar.gz >fresh.tar.gz.sha256)
+refuses "an address Caddy has already" "Caddy already serves slate.example.com" site fresh x slate.example.com public
+touch "$root/caddy-cant-read"
+refuses "a site while Caddy can't read its settings" "sudo caddy adapt" site fresh x fresh.example.com public
+rm "$root/caddy-cant-read"
+echo "import other/*.caddy" >"$root/caddy/Caddyfile"
+refuses "a site before Caddy takes in otto's" "add this line at the end of" site fresh x fresh.example.com public
+echo "import $root/caddy/otto/*.caddy" >"$root/caddy/Caddyfile"
+adding "adds a site that has no DNS record yet" 0 site nowhere x nowhere.example.com public
+installs "but doesn't deploy it" 12 nowhere main-aaaaaaa
+expect "it says why" 'grep -q "nowhere.example.com has no DNS record yet" "$root/out"'
+
+adding "adds one more" 0 site fresh fresh fresh.example.com public
+touch "$root/caddy-ignores"
+first_deploy "refuses when Caddy doesn't take the file in" 12
+rm "$root/caddy-ignores"
+touch "$root/caddy-down"
+first_deploy "takes the site out of Caddy again when it doesn't load" 12
+expect "Caddy is as it was" 'grep -q blog.example.com "$root/serving" && ! grep -q fresh "$root/serving"'
+expect "it says where to look" 'grep -q "check that its DNS record" "$root/out"'
+rm "$root/caddy-down"
+touch "$root/caddy-breaks"
+mv "$root/caddy/otto/blog.caddy" "$root/"
+first_deploy "takes it out when Caddy doesn't start with it" 12
+expect "Caddy is back" '[[ -s $root/serving ]]'
+mv "$root/blog.caddy" "$root/caddy/otto/"
+first_deploy "says so when Caddy doesn't come back" 11
+expect "loudly" 'grep -q "CADDY DIDN.T COME BACK" "$root/out"'
+rm "$root/caddy-breaks"
+installs "then deploys it once Caddy works" 0 fresh main-aaaaaaa
+expect "the live path shows it" '[[ $(cat "$root/www/fresh.example.com/index.html") == "a blog" ]]'
 
 echo
 if ((failures)); then
