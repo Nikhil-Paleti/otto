@@ -100,12 +100,13 @@ impl Releases {
 
     /// The token to read `app` with: none for a public app, and an error
     /// for a private one until the owner adds a token.
-    fn token_for(&self, app: &str) -> anyhow::Result<Option<GithubToken>> {
+    fn token_for(&self, app: &App) -> anyhow::Result<Option<GithubToken>> {
         match &self.tokens {
-            Some(tokens) if tokens.is_private(app) => match tokens.get(app) {
+            Some(tokens) if tokens.is_private(&app.name) => match tokens.get(&app.name) {
                 Some(token) => Ok(Some(token)),
                 None => anyhow::bail!(
-                    "{app}'s repository is private; otto needs a GitHub token to read it"
+                    "{}'s repository is private; otto needs a GitHub token to read it",
+                    app.shown_name
                 ),
             },
             _ => Ok(None),
@@ -114,7 +115,7 @@ impl Releases {
 
     /// The newest commit on `app`'s main branch: 40 hex digits.
     pub async fn newest_commit(&self, app: &App) -> anyhow::Result<String> {
-        let token = self.token_for(&app.name)?;
+        let token = self.token_for(app)?;
         let url = format!("{}/repos/{}/commits/main", self.api, app.repo);
         let sha = ask(
             &self.http,
@@ -155,7 +156,7 @@ impl Releases {
 
     /// Asks GitHub now and remembers the answer.
     pub async fn check(&self, app: &App) -> Check {
-        let result = match self.token_for(&app.name) {
+        let result = match self.token_for(app) {
             Ok(token) => fetch(&self.http, &self.api, app, token.as_ref()).await,
             Err(e) => Err(e),
         };
@@ -437,6 +438,7 @@ mod tests {
         let app = |name: &str| App {
             name: name.into(),
             repo: format!("Nikhil-Paleti/{name}"),
+            shown_name: name.into(),
         };
         let gh = FakeGithub::start().await;
         gh.set_releases("Nikhil-Paleti/website", &["main-aaaaaaa"]);
@@ -495,6 +497,7 @@ mod tests {
         let slate = App {
             name: "slate".into(),
             repo: "Nikhil-Paleti/slate".into(),
+            shown_name: "slate".into(),
         };
         // 150 releases, newest first. GitHub lists by tag name, so the
         // newest few, with the lowest tags, are on the second page.
@@ -514,6 +517,7 @@ mod tests {
         let slate = App {
             name: "slate".into(),
             repo: "Nikhil-Paleti/slate".into(),
+            shown_name: "slate".into(),
         };
         assert!(releases.get("slate").checked_at.is_none());
         gh.set_releases("Nikhil-Paleti/slate", &["main-aaaaaaa", "main-bbbbbbb"]);

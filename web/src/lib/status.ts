@@ -118,13 +118,13 @@ export const VERB: Record<DeployKind, string> = { deploy: 'to', rollback: 'back 
 /** What a deploy of this release does, for the question before it starts. */
 export function whatHappens(app: AppView, release: Release): string {
   return release.site
-    ? `otto puts the new files beside the old ones, switches ${app.name} over and loads its homepage. Nothing stops, and the old files go back by themselves if the homepage doesn't load.`
-    : `${app.name} stops for a few seconds while its binary is swapped. otto backs up the binary and database first and puts them back by itself if the new one doesn't come up healthy.`;
+    ? `otto puts the new files beside the old ones, switches ${app.shown_name} over and loads its homepage. Nothing stops, and the old files go back by themselves if the homepage doesn't load.`
+    : `${app.shown_name} stops for a few seconds while its binary is swapped. otto backs up the binary and database first and puts them back by itself if the new one doesn't come up healthy.`;
 }
 
 /** What building on the server does. */
 export function whatBuildingDoes(app: AppView): string {
-  return `The server builds the newest commit on ${app.name}'s main branch, which takes a minute or so, then puts it live like a release. If the build fails, nothing changes.`;
+  return `The server builds the newest commit on ${app.shown_name}'s main branch, which takes a minute or so, then puts it live like a release. If the build fails, nothing changes.`;
 }
 
 /** Whether Deploy latest has anything to do. */
@@ -132,28 +132,28 @@ export function canDeployLatest(app: AppView): boolean {
   return !!app.latest && app.current !== app.latest.tag && !builtNewer(app);
 }
 
-/** What a deploy that didn't work means, for the top of its page. */
-export function whatWentWrong(d: Deploy): { title: string; text: string } | null {
+/** What a deploy of `app` that didn't work means, for the top of its page. */
+export function whatWentWrong(d: Deploy, app: string): { title: string; text: string } | null {
   const before = d.previous ? shortTag(d.previous) : 'what it ran before';
   switch (d.status) {
     case 'rolled_back':
       return {
-        title: `${d.app} is running ${before} again`,
+        title: `${app} is running ${before} again`,
         text: "The new build didn't come up, so otto put the old one back. The reason is near the end of the log.",
       };
     case 'broken':
       return {
-        title: `Look at ${d.app} on the server now`,
+        title: `Look at ${app} on the server now`,
         text: `The new build didn't come up, and putting ${before} back failed too. The end of the log says where it stopped.`,
       };
     case 'refused':
       return { title: 'Nothing changed', text: 'The install stopped before it touched anything. The log says why.' };
     case 'build_failed':
-      return { title: 'Nothing changed', text: `The build failed, so ${d.app} is as it was. The log says why.` };
+      return { title: 'Nothing changed', text: `The build failed, so ${app} is as it was. The log says why.` };
     case 'failed':
     case 'interrupted':
       return {
-        title: `Check ${d.app} on the server`,
+        title: `Check ${app} on the server`,
         text: "otto didn't hear how this one ended. The log has what it saw.",
       };
     default:

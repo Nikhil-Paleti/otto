@@ -127,7 +127,7 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 fn tools() -> Value {
     let app = json!({
         "type": "string",
-        "description": "The app's name as list_apps gives it, like slate.",
+        "description": "The app's name as list_apps gives it, like slate; not its shown_name.",
     });
     let reads = |open_world: bool| {
         json!({
@@ -144,7 +144,8 @@ fn tools() -> Value {
             "description": "Every app otto deploys: the release the server runs \
                 (null until otto's first deploy of it), the newest release on GitHub, \
                 when otto last checked GitHub, and the app's last deploy. \
-                running_deploy is the id of the deploy under way, if any.",
+                running_deploy is the id of the deploy under way, if any. shown_name is what \
+                the owner calls the app on otto's page.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": reads(false),
         },
@@ -447,7 +448,9 @@ mod tests {
         assert_eq!(out["apps"][0]["name"], "slate");
         assert_eq!(out["apps"][0]["latest"]["tag"], "main-90aac0b");
         assert!(out["apps"][0].get("releases").is_none());
-        assert_eq!(out["apps"][1]["name"], "kite");
+        let shown = |i: usize| (&out["apps"][i]["name"], &out["apps"][i]["shown_name"]);
+        assert_eq!(shown(0), (&json!("slate"), &json!("slate")));
+        assert_eq!(shown(1), (&json!("kite"), &json!("My kite")));
         assert_eq!(out["running_deploy"], Value::Null);
 
         let out = tool(&app, "get_app", json!({"app": "slate"})).await;

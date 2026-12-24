@@ -14,6 +14,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use crate::apps::Apps;
 use crate::auth::{Auth, IdentityHeaders, ProxySecrets};
 use crate::db::Db;
 use crate::deploy::{Deploy, Deployer, Line};
@@ -268,7 +269,9 @@ impl TestApp {
             .unwrap();
         let state = AppState {
             apps: "slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite"
-                .parse()
+                .parse::<Apps>()
+                .unwrap()
+                .show_as(&["kite=My kite".to_owned()])
                 .unwrap(),
             releases,
             deployer: Deployer::new(db, vec![script.display().to_string()], state_dir, || {

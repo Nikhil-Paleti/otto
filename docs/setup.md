@@ -208,13 +208,15 @@ repository. Do these in order, once.
    ```
 
 4. **List it on otto's page.** In `sudo systemctl edit otto`, add `website`
-   to the end of `OTTO_APPS` and these two lines:
+   to the end of `OTTO_APPS` and these three lines. The last one is what
+   the page calls it; everywhere else it stays `website`:
 
    ```ini
    [Service]
    Environment=OTTO_APPS=slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite,otto=Nikhil-Paleti/otto,website=Nikhil-Paleti/nikhil-paleti.github.io
    Environment=OTTO_PRIVATE_APPS=website
    Environment=OTTO_BUILD_APPS=website
+   Environment=OTTO_SHOWN_NAMES=website=nikhilpaleti.com
    ```
 
    ```sh
@@ -315,4 +317,5 @@ token send only GETs. otto still offers it nothing that writes.
    script (step 4). otto can't change this script; it stays a step by hand.
    For another static site, copy `website`'s block and follow section 10.
 4. Add `name=owner/repo` to `OTTO_APPS` (`sudo systemctl edit otto`) and
-   restart otto.
+   restart otto. To have the page call it something else, add
+   `name=shown-name` to `OTTO_SHOWN_NAMES` too, with commas between apps.

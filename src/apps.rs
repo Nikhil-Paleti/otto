@@ -8,8 +8,12 @@ use anyhow::{bail, ensure};
 /// One app: `slate`, released from `Nikhil-Paleti/slate`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct App {
+    /// Its name in addresses, the API, the history and on the server.
     pub name: String,
     pub repo: String,
+    /// What the page calls it: its name, unless the server's setup says
+    /// otherwise.
+    pub shown_name: String,
 }
 
 /// The apps, in the order the page lists them.
@@ -19,6 +23,25 @@ pub struct Apps(pub Vec<App>);
 impl Apps {
     pub fn get(&self, name: &str) -> Option<&App> {
         self.0.iter().find(|a| a.name == name)
+    }
+
+    /// Calls apps something else on the page: `website=nikhilpaleti.com`.
+    pub fn show_as(mut self, names: &[String]) -> anyhow::Result<Self> {
+        for entry in names.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+            let Some((name, shown)) = entry.split_once('=') else {
+                bail!("{entry:?} should look like name=the name to show");
+            };
+            let (name, shown) = (name.trim(), shown.trim());
+            ensure!(
+                (1..=64).contains(&shown.chars().count()) && !shown.contains(char::is_control),
+                "{shown:?} isn't a name to show (1 to 64 characters)"
+            );
+            let Some(app) = self.0.iter_mut().find(|a| a.name == name) else {
+                bail!("{name:?} isn't in OTTO_APPS");
+            };
+            app.shown_name = shown.into();
+        }
+        Ok(self)
     }
 }
 
@@ -45,6 +68,7 @@ impl std::str::FromStr for Apps {
             apps.push(App {
                 name: name.into(),
                 repo: repo.into(),
+                shown_name: name.into(),
             });
         }
         ensure!(!apps.is_empty(), "no apps listed");
@@ -116,6 +140,23 @@ mod tests {
             "-x=a/b",
         ] {
             assert!(bad.parse::<Apps>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn shows_an_app_under_another_name() {
+        let apps: Apps = "slate=a/slate,website=a/site".parse().unwrap();
+        let shown = |names: &str| {
+            let names: Vec<String> = names.split(',').map(str::to_owned).collect();
+            apps.clone().show_as(&names)
+        };
+        let named = shown(" website = nikhilpaleti.com ,").unwrap();
+        assert_eq!(named.get("website").unwrap().shown_name, "nikhilpaleti.com");
+        assert_eq!(named.get("slate").unwrap().shown_name, "slate");
+        assert!(named.get("nikhilpaleti.com").is_none());
+        assert_eq!(shown("").unwrap(), apps);
+        for bad in ["website", "website=", "kite=x", "website=a\nb"] {
+            assert!(shown(bad).is_err(), "{bad:?}");
         }
     }
 

@@ -51,6 +51,8 @@ async fn me(caller: Caller) -> Json<Caller> {
 #[derive(Debug, Serialize)]
 pub struct AppView {
     name: String,
+    /// What the page calls it, which can be something else.
+    shown_name: String,
     repo: String,
     /// The release the install script last installed; `null` until otto's
     /// first deploy of this app.
@@ -97,6 +99,7 @@ pub(crate) async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
     };
     Ok(AppView {
         name: app.name.clone(),
+        shown_name: app.shown_name.clone(),
         repo: app.repo.clone(),
         current,
         latest: check.releases.first().cloned(),
@@ -179,7 +182,7 @@ async fn deploy(
     let Some(at) = releases.iter().position(|r| r.tag == body.release) else {
         return Err(ApiError::BadRequest(format!(
             "{} has no release {:?} on GitHub that otto can install",
-            app.name, body.release
+            app.shown_name, body.release
         )));
     };
     // Older than what runs now (the list is newest first): a rollback.
@@ -221,7 +224,7 @@ async fn build(
     if !state.builds.contains(&app.name) {
         return Err(ApiError::BadRequest(format!(
             "the server doesn't build {}; deploy a release",
-            app.name
+            app.shown_name
         )));
     }
     let commit = state
@@ -234,7 +237,7 @@ async fn build(
     if state.deployer.current(&app.name).as_deref() == Some(&tag) {
         return Err(ApiError::Conflict(format!(
             "{} already runs main's newest commit, {}",
-            app.name,
+            app.shown_name,
             &commit[..7]
         )));
     }
@@ -442,6 +445,7 @@ mod tests {
             (StatusCode::OK, &json!(false))
         );
         let error = body["check_error"].as_str().unwrap();
+        assert!(error.starts_with("My kite's repository"), "{error}");
         assert!(error.contains("needs a GitHub token"), "{error}");
     }
 

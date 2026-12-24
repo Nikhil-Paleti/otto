@@ -7,7 +7,7 @@
 
   let { otto, app, phone }: { otto: Otto; app: string | undefined; phone: boolean } = $props();
 
-  const options = $derived([{ value: '', label: 'All' }, ...(otto.apps ?? []).map((a) => ({ value: a.name, label: a.name }))]);
+  const options = $derived([{ value: '', label: 'All' }, ...(otto.apps ?? []).map((a) => ({ value: a.name, label: a.shown_name }))]);
   const history = $derived(new DeployList(otto, app));
   $effect(() => {
     void otto.deploys;
