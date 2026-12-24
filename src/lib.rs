@@ -4,6 +4,7 @@
 //! and a press of Deploy (or Rollback) runs one root-owned install script
 //! that does the work and undoes it when the new version won't come up.
 
+pub mod adding;
 pub mod api;
 pub mod apps;
 pub mod auth;
@@ -69,6 +70,7 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
 /// otto's own pages or from programs that aren't browsers.
 pub fn app(state: AppState, auth: auth::Auth, sign_out: Option<web::SignOutUrl>) -> Router {
     let mut api = api::routes()
+        .merge(adding::routes())
         .merge(settings::routes())
         .route("/api/config", get(web::config))
         .route_layer(axum::middleware::from_fn_with_state(

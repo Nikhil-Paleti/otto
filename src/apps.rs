@@ -29,7 +29,7 @@ pub struct App {
 }
 
 /// What an app added on otto's page is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Added {
     /// A static site.
@@ -197,7 +197,7 @@ pub fn is_app_name(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-fn is_repo(s: &str) -> bool {
+pub fn is_repo(s: &str) -> bool {
     let part = |p: &str| {
         !p.is_empty()
             && !p.starts_with('.')

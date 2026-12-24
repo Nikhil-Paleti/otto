@@ -224,12 +224,18 @@ pub struct TestApp {
 impl TestApp {
     /// No login: every request is the owner.
     pub async fn new() -> Self {
-        Self::build(Auth::Dev(OWNER.into()), false).await
+        Self::build(Auth::Dev(OWNER.into()), false, None).await
     }
 
     /// No login, and kite's repository is private.
     pub async fn with_private_kite() -> Self {
-        Self::build(Auth::Dev(OWNER.into()), true).await
+        Self::build(Auth::Dev(OWNER.into()), true, None).await
+    }
+
+    /// No login, and `body` in place of the install script; `$STATE` is
+    /// where it writes.
+    pub async fn with_script(body: &str) -> Self {
+        Self::build(Auth::Dev(OWNER.into()), false, Some(body)).await
     }
 
     /// Behind the proxy, with `x-auth-user` and `x-auth-via` headers.
@@ -241,21 +247,25 @@ impl TestApp {
                 headers: IdentityHeaders::new("x-auth-user", Some("x-auth-via")).unwrap(),
             },
             false,
+            None,
         )
         .await
     }
 
-    async fn build(auth: Auth, private_kite: bool) -> Self {
+    async fn build(auth: Auth, private_kite: bool, script: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("state");
-        let script = fake_install(
-            dir.path(),
-            &state_dir,
-            &format!(
-                "echo \"==> $mode$1 $2\"\necho done\nmkdir -p {s}/$1 && echo \"$2\" > {s}/$1/current\n",
-                s = state_dir.display()
+        let s = state_dir.display();
+        let script = match script {
+            Some(body) => fake_script(dir.path(), &format!("STATE='{s}'\n{body}")),
+            None => fake_install(
+                dir.path(),
+                &state_dir,
+                &format!(
+                    "echo \"==> $mode$1 $2\"\necho done\nmkdir -p {s}/$1 && echo \"$2\" > {s}/$1/current\n"
+                ),
             ),
-        );
+        };
         let github = FakeGithub::start().await;
         let releases = Releases::new(reqwest::Client::new(), &github.url);
         let private: Vec<String> = private_kite.then(|| "kite".into()).into_iter().collect();
