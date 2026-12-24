@@ -45,7 +45,7 @@ start)
 	if grep -q migrate "$ROOT/bin/$2"; then echo migrated >>"$ROOT/data/slate.db"; fi
 	;;
 is-active) [[ -e $ROOT/running ]] ;;
-cat) [[ $2 =~ ^(slate|kite|otto|nginx)\.service$ || -e $ROOT/units/$2 ]] ;;
+cat) [[ $2 =~ ^(slate|kite|otto)\.service$ || -e $ROOT/units/$2 ]] ;;
 esac
 F
 fake curl <<'F'
@@ -535,7 +535,8 @@ refuses "too many arguments" "^otto-install: usage" site newer x x.example.com p
 
 # What the server already has.
 refuses "the name of a program" "/ls is already on this server" app ls x 8005 public
-refuses "the name of a service" "the nginx service is already" app nginx x 8005 public
+touch "$root/units/mailer.service"
+refuses "the name of a service" "the mailer service is already" app mailer x 8005 public
 refuses "the name of a user" "the user nobody is already" app nobody x 8005 public
 for there in bin lib etc state; do
 	mkdir -p "$root/$there/newer"
