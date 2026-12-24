@@ -133,9 +133,10 @@ impl Releases {
         Ok(sha.to_owned())
     }
 
-    /// Whether `token` can read `app`'s releases, asked of GitHub.
-    pub async fn try_token(&self, app: &App, token: &GithubToken) -> anyhow::Result<()> {
-        fetch_page(&self.http, &self.api, app, Some(token), 1)
+    /// Whether `app`'s releases can be read, with `token` or without one,
+    /// asked of GitHub.
+    pub async fn can_read(&self, app: &App, token: Option<&GithubToken>) -> anyhow::Result<()> {
+        fetch_page(&self.http, &self.api, app, token, 1)
             .await
             .map(|_| ())
     }

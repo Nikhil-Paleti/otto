@@ -19,7 +19,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -282,36 +282,14 @@ impl Deployer {
         release: &str,
         run: &str,
     ) -> Result<(), (&'static str, Option<i32>)> {
-        let child = Command::new(&self.command[0])
-            .args(&self.command[1..])
-            .args((kind == Kind::Build).then_some("--build"))
-            .args([app, release, run])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn();
-        let child = match child {
-            Ok(child) => child,
-            Err(e) => {
-                let line = format!("otto couldn't start {}: {e}", self.command.join(" "));
-                self.say(id, 1, &line).await;
-                return Err(("failed", None));
-            }
-        };
-        let output = match tokio::time::timeout(LAUNCH_TIMEOUT, child.wait_with_output()).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(e)) => {
-                self.say(id, 1, &format!("otto lost the install script: {e}"))
-                    .await;
-                return Err(("failed", None));
-            }
-            Err(_) => {
-                let line = format!(
-                    "the install script didn't start the install within {}s",
-                    LAUNCH_TIMEOUT.as_secs()
-                );
-                self.say(id, 1, &line).await;
+        let mut args = vec![app, release, run];
+        if kind == Kind::Build {
+            args.insert(0, "--build");
+        }
+        let output = match self.run(&args).await {
+            Ok(output) => output,
+            Err(why) => {
+                self.say(id, 1, &why).await;
                 return Err(("failed", None));
             }
         };
@@ -329,6 +307,42 @@ impl Deployer {
             }
         }
         Err((status_of(code), code))
+    }
+
+    /// Runs the script with these arguments until it returns; when it can't,
+    /// says why.
+    async fn run(&self, args: &[&str]) -> Result<Output, String> {
+        let child = Command::new(&self.command[0])
+            .args(&self.command[1..])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("otto couldn't start {}: {e}", self.command.join(" ")))?;
+        match tokio::time::timeout(LAUNCH_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(e)) => Err(format!("otto lost the install script: {e}")),
+            Err(_) => Err(format!(
+                "the install script didn't answer within {}s",
+                LAUNCH_TIMEOUT.as_secs()
+            )),
+        }
+    }
+
+    /// Asks the script for something that isn't a deploy, and returns what it
+    /// answers or, in its own words, why it refuses.
+    pub async fn ask(&self, args: &[&str]) -> Result<String, String> {
+        let output = self.run(args).await?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+        }
+        let said = String::from_utf8_lossy(&output.stderr);
+        let why = said.lines().rfind(|l| !l.trim().is_empty());
+        Err(why
+            .map(|l| l.trim_start_matches("otto-install: ").to_owned())
+            .unwrap_or_else(|| format!("the install script ended with {}", output.status)))
     }
 
     /// Follows a started install in the background until it ends.

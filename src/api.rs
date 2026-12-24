@@ -284,7 +284,7 @@ async fn save_token(
     let token = GithubToken::new(&body.token).map_err(refused)?;
     state
         .releases
-        .try_token(&app, &token)
+        .can_read(&app, Some(&token))
         .await
         .map_err(refused)?;
     tokens.save(&app.name, token)?;
