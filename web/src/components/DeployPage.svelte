@@ -1,7 +1,6 @@
 <script lang="ts">
   // One deploy: how it went, and its log, live while it runs.
   import { Badge, Button, EmptyState, PageHeader, Panel, SkeletonRows } from 'mica';
-  import { tick } from 'svelte';
   import { api, ApiError } from '../lib/api';
   import type { Otto } from '../lib/otto.svelte';
   import { shortTag, STATUS, whatWentWrong } from '../lib/status';
@@ -15,15 +14,6 @@
   let lines = $state.raw<Line[]>([]);
   let problem = $state<string | null>(null);
   let missing = $state(false);
-  let page = $state<HTMLElement>();
-
-  /** Adds lines, keeping the newest in view if it was. */
-  async function add(more: Line[]) {
-    const follow = !!page && page.scrollHeight - page.scrollTop - page.clientHeight < 80;
-    lines = [...lines, ...more];
-    await tick();
-    if (follow && deploy?.status === 'running') page?.scrollTo({ top: page.scrollHeight });
-  }
 
   $effect(() => {
     let stopped = false;
@@ -38,7 +28,7 @@
         problem = null;
         deploy = got.deploy;
         after = got.lines.at(-1)?.seq ?? after;
-        if (got.lines.length) void add(got.lines);
+        if (got.lines.length) lines = [...lines, ...got.lines];
         if (got.deploy.status === 'running') sawRunning = true;
         else {
           if (sawRunning) otto.finished(got.deploy);
@@ -78,7 +68,7 @@
   const before = $derived(deploy?.status === 'ok' && app?.current === deploy.release ? listed(deploy.previous) : undefined);
 </script>
 
-<main class="otto-page" aria-label="Deploy" bind:this={page}>
+<main class="otto-page" aria-label="Deploy">
   <PageHeader
     title={deploy ? `${deploy.app} ${deploy.kind === 'rollback' ? 'back to ' : ''}${shortTag(deploy.release)}` : 'Deploy'}
     sticky
@@ -95,7 +85,7 @@
     {/snippet}
   </PageHeader>
 
-  <div class="otto-body">
+  <div class="otto-body deploy">
     {#if missing}
       <EmptyState title="otto has no deploy {id}">
         {#snippet action()}<Button href="/deploys">All deploys</Button>{/snippet}
@@ -118,12 +108,31 @@
       {#if wrong}
         <Panel title={wrong.title} color={status.badge}><p>{wrong.text}</p></Panel>
       {/if}
-      <DeployLog {lines} {note} />
+      <DeployLog {lines} {note} running={deploy.status === 'running'} />
     {/if}
   </div>
 </main>
 
 <style>
+  /* Fits the page, so that a long log scrolls in its own box and all above it
+     stays in view. */
+  .deploy {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .deploy > :global(:not([role='log'])) {
+    flex-shrink: 0;
+  }
+
+  /* Where little height is left, such as on a phone on its side, the log
+     keeps some and the page scrolls too. */
+  @media (height < 32rem) {
+    .deploy > :global([role='log']) {
+      min-height: 12rem;
+    }
+  }
+
   .facts {
     display: flex;
     flex-wrap: wrap;
