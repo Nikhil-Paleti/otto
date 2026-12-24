@@ -34,7 +34,7 @@ async fn owner(state: &AppState) -> Result<String, String> {
         // One from before --owner only says how to deploy.
         if why.starts_with("usage:") {
             "The install script on the server is too old to add anything. Install the new one \
-             first (docs/setup.md, section 4)."
+             first (docs/setup.md in otto, step 4)."
                 .into()
         } else {
             why

@@ -309,13 +309,77 @@ For a script, make a token on tessera's admin site for
 It has to be read-write: every MCP call is a POST, and tessera lets a read
 token send only GETs. otto still offers it nothing that writes.
 
-## Adding an app later
+## Adding a website or an app from otto's page
 
-1. Install it by hand once, with its own user, service and Caddy site.
-2. Give its repository the release workflow (copy slate's).
-3. Add it to the `case $app in` block in `otto-install` and reinstall the
-   script (step 4). otto can't change this script; it stays a step by hand.
-   For another static site, copy `website`'s block and follow section 10.
-4. Add `name=owner/repo` to `OTTO_APPS` (`sudo systemctl edit otto`) and
-   restart otto. To have the page call it something else, add
-   `name=shown-name` to `OTTO_SHOWN_NAMES` too, with commas between apps.
+### Once
+
+1. Install the newest `otto-install` (step 4). It needs `jq`.
+2. Say whose GitHub repositories can be added. otto can't read or change
+   this file, and the script takes no other owner:
+
+   ```sh
+   echo Nikhil-Paleti | sudo tee /etc/otto/github-owner
+   sudo otto-install --owner    # Nikhil-Paleti
+   ```
+
+3. Have Caddy take in the sites that otto adds. This line goes at the end of
+   its settings, outside every site. Nothing changes until a site is added:
+
+   ```sh
+   printf '\nimport /etc/caddy/otto/*.caddy\n' | sudo tee -a /etc/caddy/Caddyfile
+   sudo caddy adapt --config /etc/caddy/Caddyfile >/dev/null && echo fine
+   ```
+
+### A website
+
+1. On otto's page, press **Add** and fill in the repository, a name and the
+   address.
+2. Point the address at the server in your DNS settings.
+3. If the repository is private, save a token for it when otto asks.
+4. Press **Build and deploy**.
+
+The server builds main with `npm ci` and `npm run build`, so the repository
+needs a `package-lock.json` and a build that leaves the site in `dist`. For
+anything else, give it a `scripts/release.sh` that takes `pack` and leaves
+`release/<name>.tar.gz`. It can also publish releases, like
+`main-90aac0b` with `<name>.tar.gz` and `<name>.tar.gz.sha256`.
+
+The first deploy writes `/etc/caddy/otto/<name>.caddy` and starts Caddy again,
+so every site on the server stops for a moment. If the new address doesn't
+load within two minutes, the file goes and Caddy is as it was.
+
+### An app
+
+1. On otto's page, press **Add**, choose **App**, and fill in the repository,
+   a name and the port.
+2. Do its first install by hand, in these places, with `notes` as the name:
+
+   - the program: `/usr/local/bin/notes`
+   - the service: `notes.service`, running as a user of its own
+   - the database, if it has one: `/var/lib/notes/notes.db`
+   - its health: `http://127.0.0.1:<port>/healthz` answers `{"ok":true}`
+   - its site in Caddy's settings, with its DNS record
+
+3. Give its repository the release workflow (copy slate's), so that a release
+   has `notes-x86_64-linux-musl` and its `.sha256`.
+
+Add it on the page before its first install: otto can't take a name that a
+program, service, user or folder on the server already has. An app that is
+already installed is added on the server instead, once:
+
+```sh
+sudo otto-install --add app notes notes 8004 public
+```
+
+### Taking one out
+
+There's no button for this. One that was never deployed is one file, and for
+a website its two folders:
+
+```sh
+sudo rm /var/lib/otto-install/apps/blog
+sudo rm -r /var/www/blog.example.com /var/www/blog.example.com.releases
+```
+
+After a deploy there are also `/var/lib/otto-install/blog` and, for a website,
+`/etc/caddy/otto/blog.caddy`. Restart Caddy after you remove that one.
