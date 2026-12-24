@@ -525,6 +525,7 @@ expect "Caddy doesn't have the site yet" '[[ ! -e $root/caddy/otto/blog.caddy ]]
 installs "deploys the site it added" 0 blog main-aaaaaaa
 expect "Caddy has it now, and started again once" \
 	'grep -qx "blog.example.com {" "$root/caddy/otto/blog.caddy" && grep -qx "	root \* $blog" "$root/caddy/otto/blog.caddy" && [[ $(grep -c "restart caddy" "$root/calls") == 1 ]]'
+sleep 1 # a release's folder is named by the second
 installs "deploys it again" 0 blog main-aaaaaaa
 expect "without touching Caddy" '[[ $(grep -c "restart caddy" "$root/calls") == 1 ]]'
 expect "from the repository it was told" 'grep -q "Nikhil-Paleti/my.blog/releases/download/main-aaaaaaa/blog.tar.gz" "$root/curl-calls"'
