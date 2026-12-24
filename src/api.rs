@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::apps::App;
+use crate::apps::{Added, App};
 use crate::auth::Caller;
 use crate::deploy::{Deploy, Kind, Line};
 use crate::error::{ApiError, ApiResult};
@@ -69,6 +69,8 @@ pub struct AppView {
     token_saved: bool,
     /// Whether the server can build this app itself.
     can_build: bool,
+    /// What it was added as on otto's page; `null` for one set up by hand.
+    added: Option<Added>,
     /// When the server built what runs now, if it did; `null` when that
     /// came from a release.
     built_at: Option<String>,
@@ -106,12 +108,14 @@ pub(crate) async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
         releases: check.releases,
         checked_at: check.checked_at,
         check_error: check.error,
-        private: state.releases.is_private(&app.name),
-        token_saved: state
-            .releases
-            .tokens()
-            .is_some_and(|t| t.get(&app.name).is_some()),
-        can_build: state.builds.contains(&app.name),
+        private: app.private,
+        token_saved: app.private
+            && state
+                .releases
+                .tokens()
+                .is_some_and(|t| t.get(&app.name).is_some()),
+        can_build: app.can_build,
+        added: app.added,
         built_at,
         last_deploy,
     })
@@ -119,7 +123,7 @@ pub(crate) async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
 
 async fn list_apps(_: Caller, State(state): State<AppState>) -> ApiResult<Json<Vec<AppView>>> {
     let mut out = Vec::new();
-    for app in &state.apps.0 {
+    for app in state.apps.all() {
         out.push(view(&state, &app.name).await?);
     }
     Ok(Json(out))
@@ -139,8 +143,7 @@ pub(crate) async fn check_github(state: &AppState, name: &str) -> ApiResult<AppV
     let app = state
         .apps
         .get(name)
-        .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?
-        .clone();
+        .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?;
     let recent = state
         .releases
         .get(&app.name)
@@ -172,8 +175,7 @@ async fn deploy(
     let app = state
         .apps
         .get(&name)
-        .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?
-        .clone();
+        .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?;
     let mut releases = state.releases.get(&app.name).releases;
     if releases.is_empty() {
         releases = state.releases.check(&app).await.releases;
@@ -221,7 +223,7 @@ async fn build(
         .apps
         .get(&name)
         .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?;
-    if !state.builds.contains(&app.name) {
+    if !app.can_build {
         return Err(ApiError::BadRequest(format!(
             "the server doesn't build {}; deploy a release",
             app.shown_name
@@ -229,7 +231,7 @@ async fn build(
     }
     let commit = state
         .releases
-        .newest_commit(app)
+        .newest_commit(&app)
         .await
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     // Named like a release of the same commit.
@@ -250,13 +252,13 @@ async fn build(
 }
 
 /// A private app and where its token is kept.
-fn private_app<'a>(state: &'a AppState, name: &str) -> ApiResult<(&'a App, &'a Tokens)> {
+fn private_app<'a>(state: &'a AppState, name: &str) -> ApiResult<(App, &'a Tokens)> {
     let app = state
         .apps
         .get(name)
         .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?;
     match state.releases.tokens() {
-        Some(tokens) if tokens.is_private(name) => Ok((app, tokens)),
+        Some(tokens) if app.private => Ok((app, tokens)),
         _ => Err(ApiError::BadRequest(format!(
             "{name}'s repository is public; otto needs no token for it"
         ))),
@@ -282,12 +284,12 @@ async fn save_token(
     let token = GithubToken::new(&body.token).map_err(refused)?;
     state
         .releases
-        .try_token(app, &token)
+        .try_token(&app, &token)
         .await
         .map_err(refused)?;
     tokens.save(&app.name, token)?;
     tracing::info!(user = caller.user, app = app.name, "GitHub token saved");
-    state.releases.check(app).await;
+    state.releases.check(&app).await;
     Ok(Json(view(&state, &app.name).await?))
 }
 
@@ -299,7 +301,7 @@ async fn remove_token(
     let (app, tokens) = private_app(&state, &name)?;
     tokens.remove(&app.name)?;
     tracing::info!(user = caller.user, app = app.name, "GitHub token removed");
-    state.releases.check(app).await;
+    state.releases.check(&app).await;
     Ok(Json(view(&state, &app.name).await?))
 }
 
@@ -377,6 +379,47 @@ mod tests {
 
         let (code, _) = app.post("/api/apps/tessera/refresh", None).await;
         assert_eq!(code, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn an_added_app_is_like_any_other_with_a_token_of_its_own() {
+        const TOKEN: &str = "github_pat_0123456789";
+        let app = TestApp::new().await;
+        app.write_added(
+            "notes",
+            "kind=app\nrepo=Nikhil-Paleti/notes\nat=8004\naccess=private\n",
+        );
+        app.write_added(
+            "blog",
+            "kind=site\nrepo=Nikhil-Paleti/blog\nat=blog.example.com\naccess=public\n",
+        );
+        let list = async || app.get("/api/apps").await.1;
+        let apps = list().await;
+        assert_eq!(apps[0]["added"], json!(null));
+        assert_eq!(apps[2]["name"], "blog");
+        assert_eq!(apps[2]["shown_name"], "blog.example.com");
+        assert_eq!(
+            (&apps[2]["added"], &apps[2]["can_build"]),
+            (&json!("site"), &json!(true))
+        );
+        assert_eq!(
+            (&apps[3]["added"], &apps[3]["can_build"]),
+            (&json!("app"), &json!(false))
+        );
+        assert_eq!(apps[3]["token_saved"], false);
+
+        app.github
+            .set_releases("Nikhil-Paleti/notes", &["main-90aac0b"]);
+        app.github.make_private("Nikhil-Paleti/notes", TOKEN);
+        let body = Some(json!({ "token": TOKEN }));
+        let path = "/api/apps/notes/github-token";
+        let (code, body) = app.request_with(Method::PUT, path, body, &[]).await;
+        assert_eq!((code, &body["token_saved"]), (StatusCode::OK, &json!(true)));
+        let body = Some(json!({"release": "main-90aac0b"}));
+        let (code, body) = app.post("/api/apps/notes/deploy", body).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+        app.wait_for_end(body["id"].as_i64().unwrap()).await;
+        assert_eq!(list().await[3]["current"], "main-90aac0b");
     }
 
     #[tokio::test]

@@ -89,28 +89,24 @@ impl Releases {
         self
     }
 
-    /// The tokens, if any app's repository is private.
+    /// Where the tokens for private repositories are.
     pub fn tokens(&self) -> Option<&Tokens> {
         self.tokens.as_ref()
-    }
-
-    pub fn is_private(&self, app: &str) -> bool {
-        self.tokens.as_ref().is_some_and(|t| t.is_private(app))
     }
 
     /// The token to read `app` with: none for a public app, and an error
     /// for a private one until the owner adds a token.
     fn token_for(&self, app: &App) -> anyhow::Result<Option<GithubToken>> {
-        match &self.tokens {
-            Some(tokens) if tokens.is_private(&app.name) => match tokens.get(&app.name) {
-                Some(token) => Ok(Some(token)),
-                None => anyhow::bail!(
-                    "{}'s repository is private; otto needs a GitHub token to read it",
-                    app.shown_name
-                ),
-            },
-            _ => Ok(None),
+        if !app.private {
+            return Ok(None);
         }
+        let token = self.tokens.as_ref().and_then(|t| t.get(&app.name));
+        anyhow::ensure!(
+            token.is_some(),
+            "{}'s repository is private; otto needs a GitHub token to read it",
+            app.shown_name
+        );
+        Ok(token)
     }
 
     /// The newest commit on `app`'s main branch: 40 hex digits.
@@ -188,8 +184,8 @@ impl Releases {
             let mut changes = settings.watch();
             loop {
                 let last = Instant::now();
-                for app in &apps.0 {
-                    this.check(app).await;
+                for app in apps.all() {
+                    this.check(&app).await;
                 }
                 next_check(last, &mut changes).await;
             }
@@ -436,9 +432,8 @@ mod tests {
     async fn reads_a_private_app_with_the_token_and_no_other_app() {
         const TOKEN: &str = "github_pat_0123456789";
         let app = |name: &str| App {
-            name: name.into(),
-            repo: format!("Nikhil-Paleti/{name}"),
-            shown_name: name.into(),
+            private: name == "website",
+            ..App::new(name, &format!("Nikhil-Paleti/{name}"))
         };
         let gh = FakeGithub::start().await;
         gh.set_releases("Nikhil-Paleti/website", &["main-aaaaaaa"]);
@@ -494,11 +489,7 @@ mod tests {
     async fn reads_every_page_to_find_the_newest() {
         let gh = FakeGithub::start().await;
         let releases = Releases::new(reqwest::Client::new(), &gh.url);
-        let slate = App {
-            name: "slate".into(),
-            repo: "Nikhil-Paleti/slate".into(),
-            shown_name: "slate".into(),
-        };
+        let slate = App::new("slate", "Nikhil-Paleti/slate");
         // 150 releases, newest first. GitHub lists by tag name, so the
         // newest few, with the lowest tags, are on the second page.
         let tags: Vec<String> = (0..150).map(|n| format!("main-{n:07x}")).collect();
@@ -514,11 +505,7 @@ mod tests {
     async fn remembers_the_last_good_answer_when_a_check_fails() {
         let gh = FakeGithub::start().await;
         let releases = Releases::new(reqwest::Client::new(), &gh.url);
-        let slate = App {
-            name: "slate".into(),
-            repo: "Nikhil-Paleti/slate".into(),
-            shown_name: "slate".into(),
-        };
+        let slate = App::new("slate", "Nikhil-Paleti/slate");
         assert!(releases.get("slate").checked_at.is_none());
         gh.set_releases("Nikhil-Paleti/slate", &["main-aaaaaaa", "main-bbbbbbb"]);
         let c = releases.check(&slate).await;

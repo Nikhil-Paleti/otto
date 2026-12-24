@@ -9,10 +9,10 @@
 //! app with none of its own still uses that. The first time a token is saved
 //! or removed, each such app gets a copy of its own and that file goes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, ensure};
 use axum::http::HeaderValue;
@@ -58,84 +58,59 @@ impl GithubToken {
 pub struct Tokens {
     /// The shared token's file; an app's own is this name, `-`, and the app.
     path: Arc<PathBuf>,
-    /// The apps whose repositories are private.
-    apps: Arc<HashSet<String>>,
-    now: Arc<RwLock<Saved>>,
-}
-
-struct Saved {
-    /// `None` is a file that's there but holds no token: the app has none,
-    /// not the shared one, just as the install script sees it.
-    own: HashMap<String, Option<GithubToken>>,
-    shared: Option<GithubToken>,
+    /// The apps that use the shared token while they have none of their own.
+    sharing: Arc<HashSet<String>>,
+    /// Held while the files are read or changed.
+    files: Arc<Mutex<()>>,
 }
 
 impl Tokens {
-    /// Reads the files that are there. One that can't be read or doesn't
-    /// hold a token counts as none, so otto still starts and the page asks
-    /// again.
-    pub fn open(path: &Path, apps: HashSet<String>) -> Self {
-        let own = apps
-            .iter()
-            .filter_map(|app| Some((app.clone(), read(&own_path(path, app))?)))
-            .collect();
-        let shared = read(path).flatten();
+    pub fn open(path: &Path, sharing: HashSet<String>) -> Self {
         Self {
             path: Arc::new(path.to_owned()),
-            apps: Arc::new(apps),
-            now: Arc::new(RwLock::new(Saved { own, shared })),
+            sharing: Arc::new(sharing),
+            files: Arc::default(),
         }
     }
 
-    pub fn is_private(&self, app: &str) -> bool {
-        self.apps.contains(app)
-    }
-
+    /// `app`'s token, read from its file. One that can't be read or doesn't
+    /// hold a token counts as none, and not as the shared one, just as the
+    /// install script sees it; the page asks again.
     pub fn get(&self, app: &str) -> Option<GithubToken> {
-        if !self.is_private(app) {
-            return None;
-        }
-        let now = self.now.read().unwrap_or_else(|e| e.into_inner());
-        match now.own.get(app) {
-            Some(own) => own.clone(),
-            None => now.shared.clone(),
+        let _held = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        match read(&own_path(&self.path, app)) {
+            Some(own) => own,
+            None if self.sharing.contains(app) => read(&self.path).flatten(),
+            None => None,
         }
     }
 
     /// Keeps `token` for `app` in place of the one before.
     pub fn save(&self, app: &str, token: GithubToken) -> anyhow::Result<()> {
-        ensure!(self.is_private(app), "{app}'s repository isn't private");
-        let mut now = self.now.write().unwrap_or_else(|e| e.into_inner());
-        self.split_shared(&mut now)?;
-        write(&own_path(&self.path, app), &token)?;
-        now.own.insert(app.to_owned(), Some(token));
-        Ok(())
+        let _held = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        self.split_shared()?;
+        write(&own_path(&self.path, app), &token)
     }
 
     /// Forgets `app`'s token. Other apps keep theirs.
     pub fn remove(&self, app: &str) -> anyhow::Result<()> {
-        ensure!(self.is_private(app), "{app}'s repository isn't private");
-        let mut now = self.now.write().unwrap_or_else(|e| e.into_inner());
-        self.split_shared(&mut now)?;
-        delete(&own_path(&self.path, app))?;
-        now.own.remove(app);
-        Ok(())
+        let _held = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        self.split_shared()?;
+        delete(&own_path(&self.path, app))
     }
 
     /// Gives every app that uses the shared token a copy of its own, then
     /// deletes the shared file.
-    fn split_shared(&self, now: &mut Saved) -> anyhow::Result<()> {
-        if let Some(shared) = now.shared.clone() {
-            for app in self.apps.iter() {
-                if !now.own.contains_key(app) {
-                    write(&own_path(&self.path, app), &shared)?;
-                    now.own.insert(app.clone(), Some(shared.clone()));
+    fn split_shared(&self) -> anyhow::Result<()> {
+        if let Some(shared) = read(&self.path).flatten() {
+            for app in self.sharing.iter() {
+                let own = own_path(&self.path, app);
+                if read(&own).is_none() {
+                    write(&own, &shared)?;
                 }
             }
         }
-        delete(&self.path)?;
-        now.shared = None;
-        Ok(())
+        delete(&self.path)
     }
 }
 
@@ -251,11 +226,6 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         assert!(tokens.get("notes").is_none(), "only website's");
-        assert!(
-            tokens
-                .save("slate", GithubToken::new(TOKEN).unwrap())
-                .is_err()
-        );
         assert!(open(&path).get("website").is_some(), "after a restart");
         tokens.remove("website").unwrap();
         tokens.remove("website").unwrap();
@@ -274,7 +244,7 @@ mod tests {
         let tokens = open(&path);
         assert_eq!(sent(&tokens, "website").unwrap(), TOKEN);
         assert_eq!(sent(&tokens, "notes").unwrap(), TOKEN);
-        assert!(tokens.get("slate").is_none(), "slate is public");
+        assert!(tokens.get("slate").is_none(), "slate never shared it");
         assert!(path.exists(), "nothing moves until one changes");
 
         tokens

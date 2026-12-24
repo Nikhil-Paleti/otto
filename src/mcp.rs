@@ -305,7 +305,7 @@ fn int_arg(args: &Value, key: &str) -> Result<Option<i64>, (i64, String)> {
 
 async fn list_apps(state: &AppState) -> Result<Value, ApiError> {
     let mut apps = Vec::new();
-    for app in &state.apps.0 {
+    for app in state.apps.all() {
         let mut v = json!(view(state, &app.name).await?);
         // The full list is get_app's; here, only what list_apps promises.
         if let Some(o) = v.as_object_mut() {
