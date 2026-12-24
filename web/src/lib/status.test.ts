@@ -19,6 +19,7 @@ function app(current: string | null, tags: string[]): AppView {
     private: false,
     token_saved: false,
     can_build: false,
+    added: null,
     built_at: null,
   };
 }

@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -44,8 +43,9 @@ struct Args {
     install: String,
 
     /// Where the install script records what each app runs
-    /// (`<dir>/<app>/current`) and each run's log and result
-    /// (`<dir>/runs/<run>/`).
+    /// (`<dir>/<app>/current`), each run's log and result
+    /// (`<dir>/runs/<run>/`) and the apps added on otto's page
+    /// (`<dir>/apps/<app>`).
     #[arg(long, env = "OTTO_STATE_DIR", default_value = "/var/lib/otto-install")]
     state_dir: PathBuf,
 
@@ -174,28 +174,30 @@ async fn main() -> anyhow::Result<()> {
     if interrupted > 0 {
         tracing::warn!(interrupted, "deploys were running when otto last stopped");
     }
-    let mut releases = otto::releases::Releases::new(otto::http_client()?, &args.github_api);
     let apps = args
         .apps
         .clone()
         .show_as(&args.shown_names)
-        .context("OTTO_SHOWN_NAMES")?;
-    let private = known(&args, &args.private_apps, "OTTO_PRIVATE_APPS")?;
-    let builds = known(&args, &args.build_apps, "OTTO_BUILD_APPS")?;
-    if !private.is_empty() {
-        let path = args
-            .github_token_file
-            .clone()
-            .unwrap_or_else(|| args.db.with_file_name("github-token"));
-        releases = releases.with_tokens(otto::token::Tokens::open(&path, private));
-    }
+        .context("OTTO_SHOWN_NAMES")?
+        .mark(&args.private_apps, |app| app.private = true)
+        .context("OTTO_PRIVATE_APPS")?
+        .mark(&args.build_apps, |app| app.can_build = true)
+        .context("OTTO_BUILD_APPS")?;
+    let path = args
+        .github_token_file
+        .clone()
+        .unwrap_or_else(|| args.db.with_file_name("github-token"));
+    let private = apps.all().into_iter().filter(|app| app.private);
+    let sharing = private.map(|app| app.name).collect();
+    let releases = otto::releases::Releases::new(otto::http_client()?, &args.github_api)
+        .with_tokens(otto::token::Tokens::open(&path, sharing));
+    let apps = apps.with_added(args.state_dir.join("apps"));
     releases.spawn_poller(apps.clone(), settings.clone());
     let state = otto::AppState {
         apps,
         releases,
         deployer,
         settings,
-        builds: std::sync::Arc::new(builds),
     };
     let app = otto::app(state, auth, args.sign_out_url);
 
@@ -207,22 +209,6 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
-}
-
-/// The names in a list of apps, each of which must be in OTTO_APPS.
-fn known(args: &Args, names: &[String], option: &str) -> anyhow::Result<HashSet<String>> {
-    let names: HashSet<String> = names
-        .iter()
-        .map(|n| n.trim().to_owned())
-        .filter(|n| !n.is_empty())
-        .collect();
-    for name in &names {
-        anyhow::ensure!(
-            args.apps.get(name).is_some(),
-            "{option} lists {name:?}, which isn't in OTTO_APPS"
-        );
-    }
-    Ok(names)
 }
 
 #[cfg(debug_assertions)]

@@ -59,6 +59,8 @@ export interface AppView {
   token_saved: boolean;
   /** The server can build this app itself. */
   can_build: boolean;
+  /** What it was added as on otto's page; null for one set up by hand. */
+  added: 'site' | 'app' | null;
   /** When the server built what runs now; null when that's a release. */
   built_at: string | null;
 }

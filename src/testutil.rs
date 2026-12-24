@@ -257,12 +257,11 @@ impl TestApp {
             ),
         );
         let github = FakeGithub::start().await;
-        let mut releases = Releases::new(reqwest::Client::new(), &github.url);
-        if private_kite {
-            let private = ["kite".to_owned()].into();
-            let path = dir.path().join("github-token");
-            releases = releases.with_tokens(Tokens::open(&path, private));
-        }
+        let releases = Releases::new(reqwest::Client::new(), &github.url);
+        let private: Vec<String> = private_kite.then(|| "kite".into()).into_iter().collect();
+        let path = dir.path().join("github-token");
+        let sharing = private.iter().cloned().collect();
+        let releases = releases.with_tokens(Tokens::open(&path, sharing));
         let db = Db::open_in_memory().unwrap();
         let settings = SettingsStore::open(db.clone(), Settings::default())
             .await
@@ -272,18 +271,18 @@ impl TestApp {
                 .parse::<Apps>()
                 .unwrap()
                 .show_as(&["kite=My kite".to_owned()])
-                .unwrap(),
+                .unwrap()
+                .mark(&private, |app| app.private = true)
+                .unwrap()
+                .mark(&private, |app| app.can_build = true)
+                .unwrap()
+                .with_added(state_dir.join("apps")),
             releases,
             deployer: Deployer::new(db, vec![script.display().to_string()], state_dir, || {
                 Duration::from_secs(10)
             })
             .poll_every(Duration::from_millis(10)),
             settings,
-            builds: Arc::new(if private_kite {
-                ["kite".to_owned()].into()
-            } else {
-                Default::default()
-            }),
         };
         Self {
             router: app(state.clone(), auth, None),
@@ -298,6 +297,13 @@ impl TestApp {
         let dir = self.dir.path().join("state").join(app);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("current"), format!("{tag}\n")).unwrap();
+    }
+
+    /// Writes down an added app, as the install script does.
+    pub fn write_added(&self, name: &str, text: &str) {
+        let dir = self.dir.path().join("state/apps");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
     }
 
     pub async fn get(&self, uri: &str) -> (StatusCode, Value) {
