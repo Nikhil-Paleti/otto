@@ -8,6 +8,7 @@ function app(current: string | null, tags: string[]): AppView {
   const releases = tags.map(rel);
   return {
     name: 'slate',
+    shown_name: 'slate',
     repo: 'Nikhil-Paleti/slate',
     current,
     latest: releases[0] ?? null,
@@ -109,8 +110,8 @@ describe('status', () => {
   });
 
   it('says what a deploy that went wrong means', () => {
-    expect(whatWentWrong(deploy('ok', 'main-bbbbbbb'))).toBeNull();
-    expect(whatWentWrong(deploy('rolled_back', 'main-bbbbbbb'))?.title).toBe('slate is running main-aaaaaaa again');
-    expect(whatWentWrong(deploy('refused', 'main-bbbbbbb'))?.title).toBe('Nothing changed');
+    expect(whatWentWrong(deploy('ok', 'main-bbbbbbb'), 'slate')).toBeNull();
+    expect(whatWentWrong(deploy('rolled_back', 'main-bbbbbbb'), 'My slate')?.title).toBe('My slate is running main-aaaaaaa again');
+    expect(whatWentWrong(deploy('refused', 'main-bbbbbbb'), 'slate')?.title).toBe('Nothing changed');
   });
 });

@@ -29,6 +29,11 @@ struct Args {
     )]
     apps: otto::apps::Apps,
 
+    /// What otto's page calls an app, where that isn't its name:
+    /// `website=nikhilpaleti.com`, comma-separated.
+    #[arg(long, env = "OTTO_SHOWN_NAMES", value_delimiter = ',')]
+    shown_names: Vec<String>,
+
     /// The install command, split on spaces. otto adds the app's name, the
     /// release tag and a run id, and nothing else.
     #[arg(
@@ -170,6 +175,11 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(interrupted, "deploys were running when otto last stopped");
     }
     let mut releases = otto::releases::Releases::new(otto::http_client()?, &args.github_api);
+    let apps = args
+        .apps
+        .clone()
+        .show_as(&args.shown_names)
+        .context("OTTO_SHOWN_NAMES")?;
     let private = known(&args, &args.private_apps, "OTTO_PRIVATE_APPS")?;
     let builds = known(&args, &args.build_apps, "OTTO_BUILD_APPS")?;
     if !private.is_empty() {
@@ -179,9 +189,9 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| args.db.with_file_name("github-token"));
         releases = releases.with_tokens(otto::token::Tokens::open(&path, private));
     }
-    releases.spawn_poller(args.apps.clone(), settings.clone());
+    releases.spawn_poller(apps.clone(), settings.clone());
     let state = otto::AppState {
-        apps: args.apps.clone(),
+        apps,
         releases,
         deployer,
         settings,

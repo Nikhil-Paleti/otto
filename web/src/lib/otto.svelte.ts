@@ -43,6 +43,11 @@ export class Otto {
     return this.apps?.find((a) => a.name === name);
   }
 
+  /** What to call the app a deploy names. */
+  shown(name: string): string {
+    return this.app(name)?.shown_name ?? name;
+  }
+
   /** What went wrong, in words; a sign-in that ran out shows on the whole page. */
   said(e: unknown): string {
     if (e instanceof ApiError && e.status === 401) this.signedOut = true;
@@ -127,7 +132,7 @@ export class Otto {
 
   /** A deploy he was watching came to its end. */
   finished(d: Deploy): void {
-    const said = `${d.app} ${shortTag(d.release)}: ${STATUS[d.status].label.toLowerCase()}`;
+    const said = `${this.shown(d.app)} ${shortTag(d.release)}: ${STATUS[d.status].label.toLowerCase()}`;
     toast(said, { tone: d.status === 'ok' ? 'normal' : 'problem' });
     void this.load();
   }

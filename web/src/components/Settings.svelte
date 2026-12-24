@@ -51,8 +51,8 @@
 {#snippet appsRows()}
   {#each apps as app (app.name)}
     <ListRow href="/apps/{app.name}">
-      {#snippet leading()}<AppMark name={app.name} decorative />{/snippet}
-      {app.name}
+      {#snippet leading()}<AppMark name={app.shown_name} decorative />{/snippet}
+      {app.shown_name}
       {#snippet description()}{app.repo}{app.private ? ', private' : ''}{app.can_build ? ', can be built on the server' : ''}{/snippet}
     </ListRow>
   {/each}

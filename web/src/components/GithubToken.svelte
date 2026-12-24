@@ -46,14 +46,14 @@
   }
 </script>
 
-<ListRow>
-  Token for {app.name}
+<ListRow class="wraps">
+  Token for {app.shown_name}
   {#snippet description()}
     {#if app.token_saved}
-      Saved. otto uses it for {app.name} and no other app, and never shows it again.
+      Saved. otto uses it for {app.shown_name} and no other app, and never shows it again.
       {#if app.check_error}<span role="alert">{app.check_error}</span>{/if}
     {:else}
-      {app.name}'s repository is private.
+      {app.shown_name}'s repository is private.
       <a href={newTokenUrl(app)} target="_blank" rel="noreferrer">Make a token on GitHub</a>: under Repository access pick
       only {app.repo}, and leave Contents on Read-only.
     {/if}
@@ -87,8 +87,8 @@
 
 <ConfirmDialog
   bind:open={removing}
-  title="Remove {app.name}'s token?"
-  description="otto can't deploy {app.name} until you add another. Other apps aren't affected. The token itself keeps working until you delete it on GitHub."
+  title="Remove {app.shown_name}'s token?"
+  description="otto can't deploy {app.shown_name} until you add another. Other apps aren't affected. The token itself keeps working until you delete it on GitHub."
   confirm="Remove"
   onconfirm={remove}
 />

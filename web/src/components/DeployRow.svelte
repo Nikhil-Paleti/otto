@@ -21,8 +21,8 @@
   } = $props();
 </script>
 
-<ListRow href="/deploys/{d.id}">
-  {#if named}{d.app} <span class="quiet">{VERB[d.kind]}</span>{:else if d.kind !== 'deploy'}<span class="quiet">{VERB[d.kind]}</span>{/if}
+<ListRow class="wraps" href="/deploys/{d.id}">
+  {#if named}{otto.shown(d.app)} <span class="quiet">{VERB[d.kind]}</span>{:else if d.kind !== 'deploy'}<span class="quiet">{VERB[d.kind]}</span>{/if}
   <span class="mono">{shortTag(d.release)}</span>
   {#snippet description()}
     {day ? momentText(d.started_at, otto.now) : timeOfDay(d.started_at)}{#if d.finished_at}, took {tookText(d.started_at, d.finished_at)}{/if}

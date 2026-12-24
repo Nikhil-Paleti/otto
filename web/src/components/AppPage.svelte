@@ -28,9 +28,9 @@
   });
 </script>
 
-<main class="otto-page" aria-label={app.name}>
-  <PageHeader title={app.name} breadcrumb={[{ label: 'Overview', href: '/' }]} sticky>
-    {#snippet icon()}<AppMark name={app.name} size={24} decorative />{/snippet}
+<main class="otto-page" aria-label={app.shown_name}>
+  <PageHeader title={app.shown_name} breadcrumb={[{ label: 'Overview', href: '/' }]} sticky>
+    {#snippet icon()}<AppMark name={app.shown_name} size={24} decorative />{/snippet}
     {#snippet actions()}
       {#if app.can_build && !noToken}
         <Button variant={newest ? 'secondary' : 'primary'} disabled={!!otto.running} onclick={() => otto.ask(app, null)}>Build and deploy</Button>

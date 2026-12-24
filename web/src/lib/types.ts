@@ -42,7 +42,10 @@ export interface Line {
 }
 
 export interface AppView {
+  /** Its name in addresses and otto's API. */
   name: string;
+  /** What the pages call it. */
+  shown_name: string;
   repo: string;
   current: string | null;
   latest: Release | null;

@@ -32,8 +32,8 @@
     <NavSection title="Apps">
       {#each otto.apps as app (app.name)}
         {@const { label, color } = standing(app)}
-        <NavItem label={app.name} href="/apps/{app.name}" active={at.page === 'app' && at.app === app.name} count={newerBuilds(app)}>
-          {#snippet icon()}<AppMark name={app.name} size={24} decorative />{/snippet}
+        <NavItem label={app.shown_name} href="/apps/{app.name}" active={at.page === 'app' && at.app === app.name} count={newerBuilds(app)}>
+          {#snippet icon()}<AppMark name={app.shown_name} size={24} decorative />{/snippet}
           {#snippet end()}
             {#if label === 'Deploying'}<StatusDot state="busy" {label} hideLabel />
             {:else if color === 'warn'}<StatusDot state="warn" {label} hideLabel />
@@ -49,7 +49,7 @@
       {#if otto.problem}
         <StatusDot class="state" size="sm" live state="warn" label="otto isn't answering" />
       {:else if otto.running}
-        <StatusDot class="state" size="sm" live state="busy" label="Deploying {otto.running.app}" />
+        <StatusDot class="state" size="sm" live state="busy" label="Deploying {otto.shown(otto.running.app)}" />
       {:else if otto.checkedAt}
         <StatusDot class="state" size="sm" live state="ok" label="Checked {formatRelative(otto.checkedAt, otto.now)}" />
       {:else}

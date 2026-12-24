@@ -56,7 +56,7 @@
   });
 
   const app = $derived(deploy ? otto.app(deploy.app) : undefined);
-  const wrong = $derived(deploy && whatWentWrong(deploy));
+  const wrong = $derived(deploy && whatWentWrong(deploy, otto.shown(deploy.app)));
   const note = $derived.by(() => {
     if (problem) return problem;
     if (deploy?.status === 'running') return lines.length ? 'Working…' : 'Waiting for the first line…';
@@ -70,7 +70,7 @@
 
 <main class="otto-page" aria-label="Deploy">
   <PageHeader
-    title={deploy ? `${deploy.app} ${deploy.kind === 'rollback' ? 'back to ' : ''}${shortTag(deploy.release)}` : 'Deploy'}
+    title={deploy ? `${otto.shown(deploy.app)} ${deploy.kind === 'rollback' ? 'back to ' : ''}${shortTag(deploy.release)}` : 'Deploy'}
     sticky
     back={() => otto.router.leave({ page: 'deploys' })}
   >
@@ -98,6 +98,8 @@
         <Badge color={status.badge}>{status.label}</Badge>
         {#if deploy.previous}
           <span><span class="mono">{shortTag(deploy.previous)}</span> to <span class="mono">{shortTag(deploy.release)}</span></span>
+        {:else}
+          <span class="mono">{shortTag(deploy.release)}</span>
         {/if}
         {#if deploy.kind === 'build'}<span>Built on the server</span>{/if}
         <span>

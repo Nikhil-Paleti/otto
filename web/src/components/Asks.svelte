@@ -19,10 +19,10 @@
   <ConfirmDialog
     bind:open={() => otto.asked !== null, (open) => open || (otto.asked = null)}
     title={!release
-      ? `Build ${app.name} on the server and deploy it?`
+      ? `Build ${app.shown_name} on the server and deploy it?`
       : back
-        ? `Roll ${app.name} back to ${shortTag(release.tag)}?`
-        : `Deploy ${shortTag(release.tag)} to ${app.name}?`}
+        ? `Roll ${app.shown_name} back to ${shortTag(release.tag)}?`
+        : `Deploy ${shortTag(release.tag)} to ${app.shown_name}?`}
     description={release ? whatHappens(app, release) : whatBuildingDoes(app)}
     confirm={!release ? 'Build and deploy' : back ? 'Roll back' : 'Deploy'}
     tone="primary"
