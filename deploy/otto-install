@@ -5,6 +5,9 @@
 #   sudo otto-install <app> <release>      e.g.  sudo otto-install slate main-90aac0b
 #   sudo otto-install <app> <release> <run>
 #   sudo otto-install --build website main-<commit> [<run>]
+#   sudo otto-install --add site <name> <repository> <address> public|private
+#   sudo otto-install --add app <name> <repository> <port> public|private
+#   sudo otto-install --owner
 #
 # With no <run>, it installs and prints as it goes, for a run by hand. otto
 # passes a <run> id: then it starts the install as its own systemd unit and
@@ -29,9 +32,16 @@
 #
 # otto runs this through one sudoers rule (deploy/otto.sudoers). It is the
 # only thing otto can do as root, so it trusts nothing otto sends: it takes
-# an app name from the list below and a release tag shaped like
-# main-<commit>, downloads that release from the app's own GitHub
-# repository, and checks the file against the checksum published with it.
+# the name of an app it knows and a release tag shaped like main-<commit>,
+# downloads that release from the app's own GitHub repository, and checks the
+# file against the checksum published with it.
+#
+# --add is how otto's page adds a site or an app. It takes a name, a
+# repository's name with no owner (that comes from $OWNER_FILE, which otto
+# can't write; --owner prints it) and a site's address or an app's port. It
+# checks each one and works out every path itself. For otto, it refuses a name
+# that anything on this server already has, and it never overwrites. A site
+# gets its folders here. An app still needs its first install by hand.
 #
 # Steps: download and check, stop the app, back up the binary and the
 # database (with its WAL), swap the binary, start the app, wait for
@@ -55,7 +65,7 @@
 # Install as root, owned by root, not writable by anyone else:
 #   sudo install -o root -g root -m 755 otto-install /usr/local/sbin/otto-install
 #
-# It never touches config, secrets, Caddy or migrations/ files: a release
+# A deploy never touches config, secrets, Caddy or migrations/ files: a release
 # that needs a config change is still a deploy by hand.
 
 set -uo pipefail
@@ -65,8 +75,13 @@ export LC_ALL=C
 
 # Where otto-install keeps what each app runs, its backups and its logs.
 STATE=/var/lib/otto-install
+# What was added with --add: a file for each app, named as it is, with the
+# answers look_up needs. otto can read them; only this script writes them.
+ADDED=$STATE/apps
+# The one GitHub account whose repositories can be added, written by hand.
+OWNER_FILE=/etc/otto/github-owner
 # Where otto keeps GitHub tokens for private repositories: each app's own is
-# in this name with -<app> after it, and an app without one uses this file.
+# in this name with -<app> after it, and website without one uses this file.
 TOKEN_FILE=/var/lib/otto/github-token
 # Backups kept per app (each is a binary and a copy of the database, or for
 # a site, its folder of files).
@@ -102,58 +117,174 @@ refuse() {
 }
 
 [[ $EUID -eq 0 ]] || refuse "run me as root (otto runs me through sudo)"
+
+# Sets where an app lives and what kind it is; fails for one otto doesn't
+# deploy. The apps in the table were set up by hand. The rest come from --add.
+look_up() { # <name>
+	kind=app private=0 builds=0 repo='' host='' health='' added=''
+	case $1 in
+	slate)
+		repo=Nikhil-Paleti/slate
+		bin=/usr/local/bin/slate
+		service=slate
+		db=/var/lib/slate/slate.db
+		health=http://127.0.0.1:8001/healthz
+		;;
+	kite)
+		repo=Nikhil-Paleti/kite
+		bin=/usr/local/bin/kite
+		service=kite
+		db=/var/lib/kite/kite.db
+		health=http://127.0.0.1:8002/healthz
+		;;
+	otto)
+		repo=Nikhil-Paleti/otto
+		bin=/usr/local/bin/otto
+		service=otto
+		db=/var/lib/otto/otto.db
+		health=http://127.0.0.1:8003/healthz
+		;;
+	website)
+		kind=site
+		private=1
+		builds=1
+		repo=Nikhil-Paleti/nikhil-paleti.github.io
+		# What Caddy serves: a symlink to the live folder in $sites.
+		live=/var/www/nikhilpaleti.com
+		sites=/var/www/nikhilpaleti.com.releases
+		host=nikhilpaleti.com
+		;;
+	*)
+		is_name "$1" && [[ -f $ADDED/$1 ]] || return 1
+		local key value at=''
+		while IFS='=' read -r key value; do
+			case $key in
+			kind) kind=$value ;;
+			repo) repo=$value ;;
+			at) at=$value ;;
+			access) [[ $value == public ]] || private=1 ;;
+			esac
+		done <"$ADDED/$1"
+		added=1
+		if [[ $kind == site ]]; then
+			host=$at
+			live=/var/www/$host
+			sites=$live.releases
+			return
+		fi
+		bin=/usr/local/bin/$1
+		service=$1
+		db=/var/lib/$1/$1.db
+		health=http://127.0.0.1:$at/healthz
+		;;
+	esac
+}
+
+# What --add takes. Every path is made from these, so none can hold a slash,
+# a space or a leading dot.
+is_name() { [[ $1 =~ ^[a-z][a-z0-9-]{0,31}$ ]]; }
+is_repo() { [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$ ]]; }
+is_address() { [[ ${#1} -le 100 && $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$ ]]; }
+is_port() { [[ $1 =~ ^[1-9][0-9]{3,4}$ ]] && (($1 >= 1024 && $1 <= 65535)); }
+
+read_owner() {
+	owner=$(head -n 1 -- "$OWNER_FILE" 2>/dev/null)
+	[[ $owner =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] ||
+		refuse "$OWNER_FILE doesn't say whose GitHub repositories otto may add yet; write it there (docs/setup.md in otto)"
+}
+
+# Says what on this server already goes by a name, if anything does.
+has_name() { # <name>
+	local path
+	for path in "/usr/local/bin/$1" "/var/lib/$1" "/etc/$1" "$STATE/$1"; do
+		[[ ! -e $path && ! -L $path ]] || { say "$path" && return; }
+	done
+	type -P -- "$1" && return
+	if systemctl cat "$1.service" >/dev/null 2>&1; then
+		say "the $1 service"
+	elif id -- "$1" >/dev/null 2>&1; then
+		say "the user $1"
+	else
+		return 1
+	fi
+}
+
+add() { # site|app <name> <repository> <address or port> public|private
+	[[ $# -eq 5 ]] ||
+		refuse "usage: otto-install --add site|app <name> <repository> <address or port> public|private"
+	local what=$1 name=$2 repository=$3 at=$4 access=$5 owner other there
+	read_owner
+	is_name "$name" || refuse "$name can't be a name: use a-z, 0-9 and -, starting with a letter, 32 at most"
+	is_repo "$repository" || refuse "$repository isn't the name of a GitHub repository"
+	[[ $access == public || $access == private ]] || refuse "say public or private, not $access"
+	case $what in
+	site) is_address "$at" || refuse "$at isn't a web address like blog.example.com" ;;
+	app) is_port "$at" || refuse "$at isn't a port from 1024 to 65535" ;;
+	*) refuse "add a site or an app, not $what" ;;
+	esac
+
+	install -d -m 755 "$STATE" "$ADDED"
+	exec 8>/run/otto-install-add.lock
+	flock -w 10 8 || refuse "another app is being added"
+	for other in slate kite otto website "$ADDED"/*; do
+		other=${other##*/}
+		look_up "$other" || continue
+		[[ $name != "$other" ]] || refuse "otto already deploys $name"
+		[[ $at != "$host" && $health != *":$at/healthz" ]] || refuse "$other already uses $at"
+	done
+	[[ ! $name =~ ^(apps|runs|logs)$ ]] || refuse "otto keeps the name $name for itself"
+	# By hand, an app that's already installed can be added.
+	if there=$(has_name "$name") && [[ $what == site || ${SUDO_USER:-} == "$RUN_USER" ]]; then
+		refuse "$there is already on this server, so otto can't add $name"
+	fi
+
+	if [[ $what == site ]]; then
+		live=/var/www/$at
+		sites=$live.releases
+		for there in "$live" "$sites"; do
+			[[ ! -e $there && ! -L $there ]] || refuse "$there is already on this server, so otto can't add $at"
+		done
+	fi
+	# From here on, whatever fails takes away what was made.
+	if ! {
+		if [[ $what == site ]]; then
+			# A page to stand in until the first deploy.
+			mkdir -m 755 "$sites" "$sites/empty" &&
+				printf '<!doctype html><title>%s</title><p>Nothing here yet.</p>\n' "$at" >"$sites/empty/index.html" &&
+				ln -sT "$sites/empty" "$live"
+		fi &&
+			printf 'kind=%s\nrepo=%s\nat=%s\naccess=%s\n' "$what" "$owner/$repository" "$at" "$access" >"$ADDED/.new" &&
+			mv -T "$ADDED/.new" "$ADDED/$name"
+	}; then
+		[[ $what == app ]] || rm -rf -- "$live" "$sites"
+		refuse "couldn't set $name up"
+	fi
+	say "otto-install: added $name"
+}
+
 mode=()
-if [[ ${1:-} == --build ]]; then
+case ${1:-} in
+--owner)
+	read_owner
+	say "$owner"
+	exit 0
+	;;
+--add)
+	add "${@:2}"
+	exit 0
+	;;
+--build)
 	mode=(--build)
 	shift
-fi
+	;;
+esac
 [[ $# -eq 2 || $# -eq 3 ]] || refuse "usage: otto-install [--build] <app> <release> [<run>]"
 app=$1
 release=$2
 run=${3:-}
 [[ $release =~ ^main-[0-9a-f]{7,40}$ ]] || refuse "$release isn't a release tag (main-<commit>)"
 [[ -z $run || $run =~ ^[0-9]{1,19}-[0-9]{1,19}$ ]] || refuse "$run isn't a run id (<deploy>-<time>)"
-
-# The apps otto may deploy, and where each one lives. Nothing else can be
-# installed. Add an app here (and to OTTO_APPS) once it has done its first
-# install by hand.
-kind=app
-private=0
-builds=0
-case $app in
-slate)
-	repo=Nikhil-Paleti/slate
-	bin=/usr/local/bin/slate
-	service=slate
-	db=/var/lib/slate/slate.db
-	health=http://127.0.0.1:8001/healthz
-	;;
-kite)
-	repo=Nikhil-Paleti/kite
-	bin=/usr/local/bin/kite
-	service=kite
-	db=/var/lib/kite/kite.db
-	health=http://127.0.0.1:8002/healthz
-	;;
-otto)
-	repo=Nikhil-Paleti/otto
-	bin=/usr/local/bin/otto
-	service=otto
-	db=/var/lib/otto/otto.db
-	health=http://127.0.0.1:8003/healthz
-	;;
-website)
-	kind=site
-	private=1
-	builds=1
-	repo=Nikhil-Paleti/nikhil-paleti.github.io
-	# What Caddy serves: a symlink to the live folder in $sites.
-	live=/var/www/nikhilpaleti.com
-	sites=/var/www/nikhilpaleti.com.releases
-	host=nikhilpaleti.com
-	;;
-*) refuse "otto doesn't deploy $app" ;;
-esac
+look_up "$app" || refuse "otto doesn't deploy $app"
 asset="$app-x86_64-linux-musl"
 [[ $kind == app ]] || asset="$app.tar.gz"
 [[ ${#mode[@]} -eq 0 || $builds == 1 ]] || refuse "the server doesn't build $app; deploy a release"
@@ -254,7 +385,7 @@ if ((private)); then
 	# a little of it, and not for long, whatever it is.
 	read_token() { timeout 5 runuser -u "$RUN_USER" -- head -c 300 -- "$1" 2>/dev/null | tr -d '\0\n'; }
 	token=$(read_token "$TOKEN_FILE-$app")
-	[[ -n $token ]] || token=$(read_token "$TOKEN_FILE")
+	[[ -n $token || -n $added ]] || token=$(read_token "$TOKEN_FILE")
 	[[ -n $token ]] || refuse "$app's repository is private; save a GitHub token for it on otto's page first"
 	[[ $token =~ ^github_pat_[A-Za-z0-9_]{10,244}$ ]] || refuse "what otto saved isn't a GitHub token; save it again on its page"
 	(umask 077 && printf 'Authorization: Bearer %s\n' "$token" >"$work/auth")
