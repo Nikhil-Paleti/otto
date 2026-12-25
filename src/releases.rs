@@ -34,6 +34,9 @@ use crate::token::{GithubToken, Tokens};
 /// GitHub's API, unless a test points otto elsewhere.
 pub const GITHUB_API: &str = "https://api.github.com";
 
+/// The version of GitHub's API that otto reads.
+const API_VERSION: &str = "2022-11-28";
+
 /// How many releases otto keeps per app: the most the owner can have listed.
 const KEEP: usize = MOST_BUILDS as usize;
 
@@ -260,7 +263,7 @@ impl Releases {
             "{}/repos/{}/actions/workflows/{WORKFLOW}",
             self.api, app.repo
         );
-        let res = send(&self.http, &url, token).await;
+        let res = send(&self.http, &url, token, API_VERSION, None).await;
         let found = match res {
             Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => Ok(false),
             Ok(res) => {
@@ -278,6 +281,65 @@ impl Releases {
             check.has_workflow = found;
         }
         found
+    }
+
+    /// Sends a request about `app`'s repository to GitHub's API: `path` is
+    /// what comes after the repository.
+    pub(crate) async fn send(
+        &self,
+        app: &App,
+        path: &str,
+        token: Option<&GithubToken>,
+        version: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let url = format!("{}/repos/{}/{path}", self.api, app.repo);
+        send(&self.http, &url, token, version, body).await
+    }
+
+    /// The token to read `app`'s commits and releases with outside the usual
+    /// checks. A public repository is read with the build token, if there is
+    /// one: any token reads those, and may ask far more often than none.
+    fn reader(&self, app: &App) -> anyhow::Result<Option<GithubToken>> {
+        match app.private {
+            true => self.token_for(app),
+            false => Ok(self.tokens.as_ref().and_then(|t| t.build())),
+        }
+    }
+
+    /// What a build of main's newest commit is called, asked of GitHub.
+    pub async fn newest_commit(&self, app: &App) -> anyhow::Result<String> {
+        let token = self.reader(app)?;
+        let main = fetch_main(&self.http, &self.api, app, token.as_ref()).await?;
+        Ok(main.newest.tag)
+    }
+
+    /// `app`'s release with this tag, asked of GitHub and added to the ones
+    /// the page lists; `None` when there's none that otto can install.
+    pub async fn release(&self, app: &App, tag: &str) -> anyhow::Result<Option<Release>> {
+        let token = self.reader(app)?;
+        let path = format!("releases/tags/{tag}");
+        let res = self
+            .send(app, &path, token.as_ref(), API_VERSION, None)
+            .await?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let release: GhRelease = answered(res, app, token.is_some())?
+            .json()
+            .await
+            .context("reading GitHub's answer")?;
+        let Some(release) = installable(&app.name, vec![release]).pop() else {
+            return Ok(None);
+        };
+        let mut checks = self.checks.write().unwrap_or_else(|e| e.into_inner());
+        let listed = &mut checks.entry(app.name.clone()).or_default().releases;
+        if listed.iter().all(|r| r.tag != release.tag) {
+            listed.push(release.clone());
+            listed.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+            listed.truncate(KEEP);
+        }
+        Ok(Some(release))
     }
 
     /// The app's releases and, for a site the server builds, main's newest
@@ -456,21 +518,27 @@ async fn ask(
     app: &App,
     token: Option<&GithubToken>,
 ) -> anyhow::Result<reqwest::Response> {
-    answered(send(http, url, token).await?, app, token.is_some())
+    let res = send(http, url, token, API_VERSION, None).await?;
+    answered(res, app, token.is_some())
 }
 
-/// Sends one request to GitHub's API.
+/// Sends one request to GitHub's API: a GET, or a POST when it has a body.
 async fn send(
     http: &reqwest::Client,
     url: &str,
     token: Option<&GithubToken>,
+    version: &str,
+    body: Option<serde_json::Value>,
 ) -> anyhow::Result<reqwest::Response> {
-    let mut req = http.get(url);
+    let mut req = match body {
+        Some(body) => http.post(url).json(&body),
+        None => http.get(url),
+    };
     if let Some(token) = token {
         req = req.header(reqwest::header::AUTHORIZATION, token.header());
     }
     req.header("accept", "application/vnd.github+json")
-        .header("x-github-api-version", "2022-11-28")
+        .header("x-github-api-version", version)
         .timeout(Duration::from_secs(20))
         .send()
         .await
@@ -478,7 +546,11 @@ async fn send(
 }
 
 /// GitHub's answer about `app`, or in words what it didn't like.
-fn answered(res: reqwest::Response, app: &App, token: bool) -> anyhow::Result<reqwest::Response> {
+pub(crate) fn answered(
+    res: reqwest::Response,
+    app: &App,
+    token: bool,
+) -> anyhow::Result<reqwest::Response> {
     let status = res.status();
     if token && status == reqwest::StatusCode::UNAUTHORIZED {
         anyhow::bail!("GitHub doesn't accept the token; it may have expired. Make a new one");

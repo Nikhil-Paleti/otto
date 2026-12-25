@@ -3,7 +3,8 @@
 //! - `GET /api/apps`: each app with what runs, what GitHub has, and its last deploy.
 //! - `POST /api/apps/{app}/refresh`: ask GitHub again now.
 //! - `POST /api/apps/{app}/deploy` with `{"release": "main-90aac0b"}`: start a deploy.
-//! - `POST /api/apps/{app}/build`: build main's newest commit here, then deploy it.
+//! - `POST /api/apps/{app}/build`: build main's newest commit, here for a site and on
+//!   GitHub for an app with a Release workflow, then deploy it.
 //! - `PUT /api/apps/{app}/github-token` with `{"token": "github_pat_..."}`: check
 //!   a private app's token and keep it.
 //! - `DELETE /api/apps/{app}/github-token`: forget it.
@@ -255,9 +256,10 @@ async fn deploy(
     Ok((StatusCode::ACCEPTED, Json(Started { id, kind })))
 }
 
-/// Has the server build main's newest commit and put it live. Which commit
-/// that is comes from GitHub, never from the request, and the install
-/// script asks GitHub again itself.
+/// Has main's newest commit built and puts it live: by GitHub for an app whose
+/// repository has a Release workflow, and by the server for a site. Which
+/// commit that is comes from GitHub, never from the request, and for a site
+/// the install script asks GitHub again itself.
 async fn build(
     caller: Caller,
     State(state): State<AppState>,
@@ -267,9 +269,15 @@ async fn build(
         .apps
         .get(&name)
         .ok_or_else(|| ApiError::NotFound(format!("otto doesn't deploy {name:?}")))?;
+    if state.releases.get(&app.name).has_workflow && !app.can_build {
+        let id = state.builds.start(&app, &caller.user).await?;
+        let kind = Kind::Deploy.as_str();
+        return Ok((StatusCode::ACCEPTED, Json(Started { id, kind })));
+    }
     if !app.can_build {
         return Err(ApiError::BadRequest(format!(
-            "the server doesn't build {}; deploy a release",
+            "{} has no Release workflow on GitHub, and the server doesn't build it; deploy a \
+             release",
             app.shown_name
         )));
     }

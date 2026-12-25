@@ -8,6 +8,7 @@ pub mod adding;
 pub mod api;
 pub mod apps;
 pub mod auth;
+pub mod building;
 pub mod db;
 pub mod deploy;
 pub mod error;
@@ -36,6 +37,7 @@ pub struct AppState {
     pub apps: apps::Apps,
     pub releases: releases::Releases,
     pub deployer: deploy::Deployer,
+    pub builds: building::Builds,
     pub settings: settings::SettingsStore,
 }
 
