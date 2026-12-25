@@ -362,8 +362,9 @@ load within two minutes, the file goes and Caddy is as it was.
    - its health: `http://127.0.0.1:<port>/healthz` answers `{"ok":true}`
    - its site in Caddy's settings, with its DNS record
 
-3. Give its repository the release workflow (copy slate's), so that a release
-   has `notes-x86_64-linux-musl` and its `.sha256`.
+3. Give its repository the Release workflow (copy slate's `release.yml` and
+   the `ci.yml` it uses), so that a release has `notes-x86_64-linux-musl` and
+   its `.sha256`.
 
 Add it on the page before its first install: otto can't take a name that a
 program, service, user or folder on the server already has. An app that is

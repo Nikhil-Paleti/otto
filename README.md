@@ -17,9 +17,10 @@ app built on [mica](https://github.com/Nikhil-Paleti/mica).
 
 ## How a deploy works
 
-1. Every app's repository builds a static x86_64 Linux binary on GitHub's
-   runners when a change lands on `main`, and publishes it as a release
-   tagged `main-<commit>` with a sha256 checksum beside it.
+1. Every app's repository has a Release workflow. When it's started, it
+   builds a static x86_64 Linux binary from `main` on GitHub's runners and
+   publishes it as a release tagged `main-<commit>` with a sha256 checksum
+   beside it. A merge alone builds nothing.
 2. otto asks GitHub for each app's releases every 10 minutes, or as often as
    you set, and when you press Check GitHub. Public repositories need no
    token; a private one is read with a read-only token of its own, which you
