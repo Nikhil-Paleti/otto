@@ -9,6 +9,7 @@
   import { RANGES } from '../lib/settings';
   import { shortTag } from '../lib/status';
   import { isAccent } from '../lib/theme';
+  import BuildToken from './BuildToken.svelte';
   import GithubToken from './GithubToken.svelte';
   import NumberSetting from './NumberSetting.svelte';
 
@@ -64,6 +65,7 @@
 {/snippet}
 
 {#snippet githubRows()}
+  <BuildToken {otto} />
   {#each apps.filter((a) => a.private) as app (app.name)}<GithubToken {otto} {app} />{/each}
   {#if set}
     <NumberSetting
