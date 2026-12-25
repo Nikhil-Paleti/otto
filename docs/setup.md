@@ -66,12 +66,14 @@ sudo systemctl edit otto
 ```
 
 In the editor, add your name exactly as tessera names you (the same value
-as slate's `SLATE_OWNER`), and where Sign out goes:
+as slate's `SLATE_OWNER`), and where Sign out goes. The last line is
+optional: with tessera's admin page there, Settings links to it.
 
 ```ini
 [Service]
 Environment=OTTO_OWNER=<you>
 Environment=OTTO_SIGN_OUT_URL=https://auth.example.com/logout?next=https://otto.example.com/
+Environment=OTTO_LOGIN_ADMIN_URL=https://auth-admin.example.com/
 ```
 
 Then:

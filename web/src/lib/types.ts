@@ -83,6 +83,8 @@ export interface NewApp {
 
 export interface Config {
   sign_out_url: string | null;
+  /** Where he chooses which AI apps can sign in. */
+  login_admin_url: string | null;
 }
 
 /** What he sets in Settings (src/settings.rs). */

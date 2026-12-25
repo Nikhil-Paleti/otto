@@ -139,6 +139,19 @@
     What agents can do
     {#snippet description()}They can see what runs, the builds and every log. They can't add, deploy or roll back.{/snippet}
   </ListRow>
+  {#if otto.config?.login_admin_url}
+    {@const admin = otto.config.login_admin_url}
+    <ListRow>
+      AI apps that can sign in
+      {#snippet description()}You choose them on tessera's admin page, which may open only over Tailscale.{/snippet}
+      {#snippet end()}
+        <Button size="sm" href={admin} target="_blank" rel="noreferrer">
+          {#snippet icon()}<Icon name="external" />{/snippet}
+          Open tessera
+        </Button>
+      {/snippet}
+    </ListRow>
+  {/if}
 {/snippet}
 
 {#snippet aboutRows()}
