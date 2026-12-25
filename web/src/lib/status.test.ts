@@ -37,6 +37,7 @@ const deploy = (status: DeployStatus, release: string, kind: DeployKind = 'deplo
   finished_at: Date.parse('2026-12-22T06:00:11Z'),
   status,
   exit_code: 0,
+  build_url: null,
 });
 
 describe('status', () => {
@@ -54,6 +55,7 @@ describe('status', () => {
     const old = app('main-aaaaaaa', ['main-bbbbbbb', 'main-aaaaaaa']);
     expect(where(old)).toEqual(['Update ready', 'ready']);
     expect(where({ ...old, last_deploy: deploy('running', 'main-bbbbbbb') })).toEqual(['Deploying', 'now']);
+    expect(where({ ...old, last_deploy: deploy('building', 'main-ccccccc') })).toEqual(['Building', 'now']);
     expect(where({ ...old, check_error: 'no' })).toEqual(["Can't check GitHub", 'look']);
     expect(where({ ...old, private: true, check_error: 'no' })).toEqual(['Needs a token', 'look']);
     expect(where({ ...old, private: true, token_saved: true })).toEqual(['Update ready', 'ready']);

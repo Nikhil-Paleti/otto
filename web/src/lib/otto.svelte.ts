@@ -4,7 +4,7 @@
 import { toast } from 'mica';
 import { api, ApiError } from './api';
 import type { Router } from './router.svelte';
-import { shortTag, STATUS } from './status';
+import { shortTag, STATUS, underWay } from './status';
 import type { AppView, Config, Deploy, Release, Settings } from './types';
 
 /** A deploy waiting for his yes: a release to put live, or a build. */
@@ -35,6 +35,8 @@ export class Otto {
 
   /** The deploy that's running: only one runs at a time. */
   running = $derived(this.deploys.find((d) => d.status === 'running') ?? null);
+  /** What's under way: that one, or else one that GitHub builds. */
+  busy = $derived(this.running ?? this.deploys.find(underWay) ?? null);
   /** When GitHub was last asked about the app it was asked about longest ago. */
   checkedAt = $derived.by(() => {
     const times = (this.apps ?? []).flatMap((a) => a.checked_at ?? []);
@@ -50,6 +52,11 @@ export class Otto {
   /** What to call the app a deploy names. */
   shown(name: string): string {
     return this.app(name)?.shown_name ?? name;
+  }
+
+  /** Nothing else can go into an app now: a deploy runs, or GitHub builds this one. */
+  blocked(app: AppView): boolean {
+    return !!this.running || app.last_deploy?.status === 'building';
   }
 
   /** What went wrong, in words; a sign-in that ran out shows on the whole page. */

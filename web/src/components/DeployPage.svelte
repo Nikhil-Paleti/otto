@@ -1,9 +1,9 @@
 <script lang="ts">
   // One deploy: how it went, and its log, live while it runs.
-  import { Badge, Button, EmptyState, PageHeader, Panel, SkeletonRows } from 'mica';
+  import { Badge, Button, EmptyState, Icon, PageHeader, Panel, SkeletonRows } from 'mica';
   import { api, ApiError } from '../lib/api';
   import type { Otto } from '../lib/otto.svelte';
-  import { shortTag, STATUS, whatWentWrong } from '../lib/status';
+  import { shortTag, STATUS, underWay, whatWentWrong } from '../lib/status';
   import type { Deploy, Line, Release } from '../lib/types';
   import { momentText, tookText } from '../lib/when';
   import DeployLog from './DeployLog.svelte';
@@ -29,7 +29,7 @@
         deploy = got.deploy;
         after = got.lines.at(-1)?.seq ?? after;
         if (got.lines.length) lines = [...lines, ...got.lines];
-        if (got.deploy.status === 'running') sawRunning = true;
+        if (underWay(got.deploy)) sawRunning = true;
         else {
           if (sawRunning) otto.finished(got.deploy);
           return;
@@ -59,6 +59,7 @@
   const wrong = $derived(deploy && whatWentWrong(deploy, otto.shown(deploy.app)));
   const note = $derived.by(() => {
     if (problem) return problem;
+    if (deploy?.status === 'building') return 'GitHub is building it…';
     if (deploy?.status === 'running') return lines.length ? 'Working…' : 'Waiting for the first line…';
     return lines.length ? undefined : 'It printed nothing.';
   });
@@ -76,11 +77,11 @@
   >
     {#snippet actions()}
       {#if app && again}
-        <Button disabled={!!otto.running} onclick={() => otto.ask(app, again)}>Try again</Button>
-      {:else if app?.can_build && wrong && deploy?.kind === 'build'}
-        <Button disabled={!!otto.running} onclick={() => otto.ask(app, null)}>Try again</Button>
+        <Button disabled={otto.blocked(app)} onclick={() => otto.ask(app, again)}>Try again</Button>
+      {:else if app && wrong && (app.can_build ? deploy?.kind === 'build' : deploy?.status === 'build_failed' && app.github_build === 'ready')}
+        <Button disabled={otto.blocked(app)} onclick={() => otto.ask(app, null)}>Try again</Button>
       {:else if app && before}
-        <Button disabled={!!otto.running} onclick={() => otto.ask(app, before)}>Roll back</Button>
+        <Button disabled={otto.blocked(app)} onclick={() => otto.ask(app, before)}>Roll back</Button>
       {/if}
     {/snippet}
   </PageHeader>
@@ -102,6 +103,12 @@
           <span class="mono">{shortTag(deploy.release)}</span>
         {/if}
         {#if deploy.kind === 'build'}<span>Built on the server</span>{/if}
+        {#if deploy.build_url}
+          <Button size="sm" href={deploy.build_url} target="_blank" rel="noreferrer">
+            {#snippet icon()}<Icon name="external" />{/snippet}
+            Build on GitHub
+          </Button>
+        {/if}
         <span>
           {momentText(deploy.started_at, otto.now)}{#if deploy.finished_at}, took {tookText(deploy.started_at, deploy.finished_at)}{/if}, by
           {deploy.by_user}
@@ -110,7 +117,7 @@
       {#if wrong}
         <Panel title={wrong.title} color={status.badge}><p>{wrong.text}</p></Panel>
       {/if}
-      <DeployLog {lines} {note} running={deploy.status === 'running'} />
+      <DeployLog {lines} {note} running={underWay(deploy)} />
     {/if}
   </div>
 </main>

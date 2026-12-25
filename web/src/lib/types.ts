@@ -22,7 +22,9 @@ export interface Main {
   running: 'newest' | 'older' | 'unknown' | null;
 }
 
+/** `building`: GitHub builds it, and nothing has changed on the server yet. */
 export type DeployStatus =
+  | 'building'
   | 'running'
   | 'ok'
   | 'rolled_back'
@@ -46,6 +48,8 @@ export interface Deploy {
   finished_at: number | null;
   status: DeployStatus;
   exit_code: number | null;
+  /** The page of the run on GitHub that built it, if otto started one. */
+  build_url: string | null;
 }
 
 export interface Line {

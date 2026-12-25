@@ -18,7 +18,9 @@
   {#snippet leading()}<AppMark name={app.shown_name} decorative />{/snippet}
   {app.shown_name}
   {#snippet description()}
-    {#if group === 'now' && last}
+    {#if last?.status === 'building'}
+      GitHub is building <span class="mono">{shortTag(last.release)}</span>
+    {:else if group === 'now' && last}
       <span class="mono">{shortTag(last.release)}</span> is going in
     {:else if noToken}
       otto can't read it without a token of its own
@@ -49,9 +51,9 @@
     {:else if wrong}
       <Button size="sm" href="/deploys/{wrong.id}">See why</Button>
     {:else if build}
-      <Button size="sm" disabled={!!otto.running} onclick={() => otto.ask(app, null)}>Build</Button>
+      <Button size="sm" disabled={otto.blocked(app)} onclick={() => otto.ask(app, null)}>Build</Button>
     {:else if group === 'ready' && app.latest}
-      <Button size="sm" disabled={!!otto.running} onclick={() => otto.ask(app, app.latest)}>Deploy</Button>
+      <Button size="sm" disabled={otto.blocked(app)} onclick={() => otto.ask(app, app.latest)}>Deploy</Button>
     {:else}
       <Icon name="chevron-right" />
     {/if}
