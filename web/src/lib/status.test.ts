@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { canDeployLatest, isBefore, newerBuilds, shortTag, standing, whatBuildingDoes, whatHappens, whatsLeft, whatWentWrong } from './status';
-import type { AppView, Deploy, DeployKind, DeployStatus, Release } from './types';
+import { canDeployLatest, isBefore, needsBuild, newerBuilds, shortTag, standing, whatBuildingDoes, whatHappens, whatsLeft, whatWentWrong } from './status';
+import type { AppView, Deploy, DeployKind, DeployStatus, Main, Release } from './types';
 
 const rel = (tag: string): Release => ({ tag, title: tag, published_at: null, url: '', site: false });
 
@@ -19,6 +19,7 @@ function app(current: string | null, tags: string[]): AppView {
     private: false,
     token_saved: false,
     can_build: false,
+    main: null,
     added: null,
     built_at: null,
   };
@@ -102,6 +103,29 @@ describe('status', () => {
     expect(canDeployLatest(a)).toBe(true);
     expect(a.releases.map((r) => isBefore(a, r))).toEqual([false, true]);
     expect(newerBuilds(a)).toBe(1);
+  });
+
+  it('compares a site the server builds with main', () => {
+    const site = (running: Main['running'], current = 'main-aaaaaaa', tags: string[] = []): AppView => ({
+      ...app(current, tags),
+      can_build: true,
+      main: { tag: 'main-ccccccc', title: 'A new photo', committed_at: '2026-12-22T07:00:00Z', running },
+    });
+    const where = (a: AppView) => [standing(a).label, standing(a).group, needsBuild(a)];
+    expect(where(site('newest', 'main-ccccccc'))).toEqual(['Up to date', 'ok', false]);
+    expect(where(site('older'))).toEqual(['New commits', 'ready', true]);
+    expect(where(site('unknown'))).toEqual(['Differs from main', 'ready', true]);
+    expect(where({ ...site(null), current: null })).toEqual(['Not built yet', 'ready', true]);
+    // A release from before doesn't count, and one of that very commit goes in without a build.
+    expect(where(site('older', 'main-aaaaaaa', ['main-bbbbbbb', 'main-aaaaaaa']))).toEqual(['New commits', 'ready', true]);
+    expect(where(site('older', 'main-aaaaaaa', ['main-ccccccc', 'main-aaaaaaa']))).toEqual(['Update ready', 'ready', false]);
+    expect(canDeployLatest(site('older', 'main-aaaaaaa', ['main-bbbbbbb', 'main-aaaaaaa']))).toBe(false);
+    expect(canDeployLatest(site('older', 'main-aaaaaaa', ['main-ccccccc', 'main-aaaaaaa']))).toBe(true);
+
+    // A build that failed counts until main moves on.
+    const failed = { ...site('older'), last_deploy: deploy('build_failed', 'main-ccccccc', 'build') };
+    expect(where(failed)).toEqual(['Build failed', 'look', false]);
+    expect(where({ ...failed, last_deploy: deploy('build_failed', 'main-bbbbbbb', 'build') })).toEqual(['New commits', 'ready', true]);
   });
 
   it('says a site is switched over, not stopped', () => {

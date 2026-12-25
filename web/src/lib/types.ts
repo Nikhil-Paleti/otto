@@ -9,6 +9,19 @@ export interface Release {
   site: boolean;
 }
 
+/** Main's newest commit, for a site the server builds. */
+export interface Main {
+  /** What a build of it is called. */
+  tag: string;
+  title: string;
+  committed_at: string | null;
+  /**
+   * Where what runs is on main: the newest commit, one of the 100 newest, or
+   * not among those. Null while otto doesn't know what runs.
+   */
+  running: 'newest' | 'older' | 'unknown' | null;
+}
+
 export type DeployStatus =
   | 'running'
   | 'ok'
@@ -59,6 +72,8 @@ export interface AppView {
   token_saved: boolean;
   /** The server can build this app itself. */
   can_build: boolean;
+  /** Null for an app the server doesn't build, and until otto has read it. */
+  main: Main | null;
   /** What it was added as on otto's page; null for one set up by hand. */
   added: 'site' | 'app' | null;
   /** When the server built what runs now; null when that's a release. */

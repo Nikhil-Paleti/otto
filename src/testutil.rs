@@ -33,29 +33,35 @@ type Repos = Arc<Mutex<HashMap<String, Option<Vec<String>>>>>;
 /// The private repositories, and the token that reads each.
 type Private = Arc<Mutex<HashMap<String, String>>>;
 
+/// Each repository's commits on main, newest first: hash and message.
+type Commits = Arc<Mutex<HashMap<String, Vec<(String, String)>>>>;
+
 /// GitHub's releases API for a few repositories, on a local port.
 #[derive(Clone)]
 pub struct FakeGithub {
     pub url: String,
     repos: Repos,
     private: Private,
-    /// Each repository's newest commit on main.
-    heads: Private,
+    commits: Commits,
 }
 
 impl FakeGithub {
     pub async fn start() -> Self {
         let repos: Repos = Arc::default();
         let private: Private = Arc::default();
-        let heads: Private = Arc::default();
-        let h = heads.clone();
-        let head = move |UrlPath((owner, repo)): UrlPath<(String, String)>| async move {
-            let head = h.lock().unwrap().get(&format!("{owner}/{repo}")).cloned();
-            head.ok_or(StatusCode::NOT_FOUND)
+        let commits: Commits = Arc::default();
+        let c = commits.clone();
+        let list = move |UrlPath((owner, repo)): UrlPath<(String, String)>| async move {
+            let all = c.lock().unwrap().get(&format!("{owner}/{repo}")).cloned();
+            let all = all.unwrap_or_default().into_iter().map(|(sha, message)| {
+                let committer = json!({ "date": "2026-12-17T12:00:00Z" });
+                json!({ "sha": sha, "commit": { "message": message, "committer": committer } })
+            });
+            axum::Json(Value::Array(all.collect()))
         };
         let router = Router::new()
             .route("/repos/{owner}/{repo}/releases", get(releases))
-            .route("/repos/{owner}/{repo}/commits/main", get(head))
+            .route("/repos/{owner}/{repo}/commits", get(list))
             .with_state((repos.clone(), private.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -64,15 +70,17 @@ impl FakeGithub {
             url,
             repos,
             private,
-            heads,
+            commits,
         }
     }
 
-    pub fn set_head(&self, repo: &str, commit: &str) {
-        self.heads
+    /// The repository's commits on main, newest first: hash and message.
+    pub fn set_commits(&self, repo: &str, commits: &[(&str, &str)]) {
+        let commits = commits.iter().map(|(c, m)| (c.to_string(), m.to_string()));
+        self.commits
             .lock()
             .unwrap()
-            .insert(repo.into(), commit.into());
+            .insert(repo.into(), commits.collect());
     }
 
     /// Only `token` reads the repository from now on.

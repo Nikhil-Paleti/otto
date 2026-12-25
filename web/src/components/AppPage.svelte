@@ -50,6 +50,7 @@
           {#if app.current}
             <span class="mono">{shortTag(app.current)}</span>
             {#if last?.status === 'ok' && last.release === app.current}<RelativeTime value={last.finished_at ?? last.started_at} />{/if}
+            {#if app.main?.running === 'unknown'}It isn't one of the newest 100 commits on main.{/if}
           {:else}
             {whatsLeft(app)}
           {/if}
@@ -57,9 +58,15 @@
         {#snippet end()}<Badge {color}>{label}</Badge>{/snippet}
       </ListRow>
       <ListRow class="wraps">
-        Newest build
+        {app.can_build ? 'Newest on main' : 'Newest build'}
         {#snippet description()}
-          {#if app.latest}
+          {#if app.main && !noToken}
+            <span class="mono">{shortTag(app.main.tag)}</span>
+            {app.main.title}
+            {#if app.main.committed_at}<RelativeTime value={app.main.committed_at} />{/if}
+          {:else if app.can_build}
+            {noToken ? "otto can't see it without a token" : "otto hasn't read it yet"}
+          {:else if app.latest}
             <span class="mono">{shortTag(app.latest.tag)}</span>
             {#if app.latest.published_at}<RelativeTime value={app.latest.published_at} />{/if}
           {:else}
@@ -105,6 +112,8 @@
             </ListRow>
           {/each}
         </ul>
+      {:else if app.can_build && !noToken}
+        <EmptyState title="Your server builds this site" description="Build and deploy takes the newest commit on main. The ones before it are under Deploys." />
       {:else}
         <EmptyState
           title="No builds yet"

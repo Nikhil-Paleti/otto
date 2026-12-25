@@ -63,16 +63,15 @@ export interface Standing {
 
 /**
  * The app's last deploy went wrong, and nothing has changed since: no newer
- * release is out. One that left the app broken counts until the next deploy.
+ * release or commit is out. One that left the app broken counts until the
+ * next deploy.
  */
 export function wentWrong(app: AppView): Deploy | null {
   const d = app.last_deploy;
   if (!d || d.status === 'ok' || d.status === 'running') return null;
   if (d.status === 'broken') return d;
-  const newer =
-    app.latest?.tag !== d.release &&
-    !!app.latest?.published_at &&
-    Date.parse(app.latest.published_at) > d.started_at;
+  const after = (tag?: string, at?: string | null) => tag !== d.release && !!at && Date.parse(at) > d.started_at;
+  const newer = after(app.latest?.tag, app.latest?.published_at) || after(app.main?.tag, app.main?.committed_at);
   // A rollback that didn't work leaves the app on the build it had.
   const settled = d.kind === 'rollback' && (d.status === 'rolled_back' || d.status === 'refused');
   return newer || settled ? null : d;
@@ -88,6 +87,12 @@ export function standing(app: AppView): Standing {
     return { label: short, color: badge, group: 'look' };
   }
   if (app.check_error) return { label: "Can't check GitHub", color: 'warn', group: 'look' };
+  const { main, latest } = app;
+  if (main?.running === 'newest') return { label: 'Up to date', color: 'ok', group: 'ok' };
+  // Unless that commit has a release, which goes in without a build.
+  if (main?.running && main.tag !== latest?.tag) {
+    return { label: main.running === 'older' ? 'New commits' : 'Differs from main', color: 'info', group: 'ready' };
+  }
   if (!app.latest) {
     if (app.built_at) return { label: 'Built on the server', color: 'ok', group: 'ok' };
     if (app.can_build && !app.current) return { label: 'Not built yet', color: 'gray', group: 'ready' };
@@ -97,6 +102,11 @@ export function standing(app: AppView): Standing {
   if (builtNewer(app)) return { label: 'Built on the server', color: 'ok', group: 'ok' };
   if (app.current === app.latest.tag) return { label: 'Up to date', color: 'ok', group: 'ok' };
   return { label: 'Update ready', color: 'info', group: 'ready' };
+}
+
+/** Whether the next thing to put live is a build of main's newest commit. */
+export function needsBuild(app: AppView): boolean {
+  return ['New commits', 'Differs from main', 'Not built yet'].includes(standing(app).label);
 }
 
 /** Whether a release is older than what runs, so putting it live is a rollback. */
@@ -139,8 +149,12 @@ export function whatBuildingDoes(app: AppView): string {
   return `The server builds the newest commit on ${app.shown_name}'s main branch, which takes a minute or so, then puts it live like a release. If the build fails, nothing changes.${joining(app)}`;
 }
 
-/** Whether Deploy latest has anything to do. */
+/**
+ * Whether Deploy latest has anything to do. Where otto knows main, only a
+ * release of its newest commit counts.
+ */
 export function canDeployLatest(app: AppView): boolean {
+  if (app.main?.running && app.main.tag !== app.latest?.tag) return false;
   return !!app.latest && app.current !== app.latest.tag && !builtNewer(app);
 }
 
