@@ -6,6 +6,7 @@ export const STATUS: Record<
   DeployStatus,
   { label: string; short: string; badge: 'info' | 'ok' | 'warn' | 'danger' | 'gray' }
 > = {
+  building: { label: 'Building on GitHub', short: 'Building', badge: 'info' },
   running: { label: 'Deploying', short: 'Deploying', badge: 'info' },
   ok: { label: 'Deployed', short: 'Deployed', badge: 'ok' },
   rolled_back: { label: 'Rolled back by itself', short: 'Rolled back', badge: 'warn' },
@@ -51,6 +52,9 @@ function builtNewer(app: AppView): boolean {
   );
 }
 
+/** GitHub builds it or the server installs it: it isn't over. */
+export const underWay = (d: Deploy): boolean => d.status === 'building' || d.status === 'running';
+
 /** The groups Overview puts apps in, in order. */
 export type Group = 'now' | 'look' | 'ready' | 'ok';
 
@@ -68,7 +72,7 @@ export interface Standing {
  */
 export function wentWrong(app: AppView): Deploy | null {
   const d = app.last_deploy;
-  if (!d || d.status === 'ok' || d.status === 'running') return null;
+  if (!d || d.status === 'ok' || underWay(d)) return null;
   if (d.status === 'broken') return d;
   const after = (tag?: string, at?: string | null) => tag !== d.release && !!at && Date.parse(at) > d.started_at;
   const newer = after(app.latest?.tag, app.latest?.published_at) || after(app.main?.tag, app.main?.committed_at);
@@ -79,7 +83,7 @@ export function wentWrong(app: AppView): Deploy | null {
 
 /** Where an app stands: its badge, and its group on Overview. */
 export function standing(app: AppView): Standing {
-  if (app.last_deploy?.status === 'running') return { label: 'Deploying', color: 'info', group: 'now' };
+  if (app.last_deploy && underWay(app.last_deploy)) return { label: STATUS[app.last_deploy.status].short, color: 'info', group: 'now' };
   if (app.private && !app.token_saved) return { label: 'Needs a token', color: 'warn', group: 'look' };
   const wrong = wentWrong(app);
   if (wrong) {
@@ -147,6 +151,11 @@ export function whatHappens(app: AppView, release: Release): string {
 /** What building on the server does. */
 export function whatBuildingDoes(app: AppView): string {
   return `The server builds the newest commit on ${app.shown_name}'s main branch, which takes a minute or so, then puts it live like a release. If the build fails, nothing changes.${joining(app)}`;
+}
+
+/** What having GitHub build it does. */
+export function whatGithubBuildDoes(app: AppView): string {
+  return `GitHub checks and builds the newest commit on ${app.shown_name}'s main branch, which takes a few minutes. Then otto deploys it: ${app.shown_name} stops for a few seconds, and the old version goes back by itself if the new one doesn't come up healthy. If the build fails, nothing changes.`;
 }
 
 /**

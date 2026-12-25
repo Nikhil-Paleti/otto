@@ -32,13 +32,15 @@
   <PageHeader title={app.shown_name} breadcrumb={[{ label: 'Overview', href: '/' }]} sticky>
     {#snippet icon()}<AppMark name={app.shown_name} size={24} decorative />{/snippet}
     {#snippet actions()}
-      {#if app.can_build && !noToken}
-        <Button variant={newest ? 'secondary' : 'primary'} disabled={!!otto.running} onclick={() => otto.ask(app, null)}>Build and deploy</Button>
+      {#if app.github_build === 'needs_token' && !noToken}
+        <Button href="/settings/github">Add build token</Button>
+      {:else if (app.can_build || app.github_build) && !noToken}
+        <Button variant={newest ? 'secondary' : 'primary'} disabled={otto.blocked(app)} onclick={() => otto.ask(app, null)}>Build and deploy</Button>
       {/if}
       {#if noToken}
         <Button variant="primary" href="/settings/github">Add token</Button>
       {:else if newest}
-        <Button variant="primary" disabled={!!otto.running} onclick={() => otto.ask(app, newest)}>Deploy newest</Button>
+        <Button variant="primary" disabled={otto.blocked(app)} onclick={() => otto.ask(app, newest)}>Deploy newest</Button>
       {/if}
     {/snippet}
   </PageHeader>
@@ -104,7 +106,7 @@
                 {#if release.tag === app.current}
                   <Badge color="ok">Running</Badge>
                 {:else}
-                  <Button variant="ghost" size="sm" disabled={!!otto.running} onclick={() => otto.ask(app, release)}>
+                  <Button variant="ghost" size="sm" disabled={otto.blocked(app)} onclick={() => otto.ask(app, release)}>
                     {isBefore(app, release) ? 'Roll back' : 'Deploy'}
                   </Button>
                 {/if}

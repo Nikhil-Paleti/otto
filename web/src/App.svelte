@@ -32,9 +32,9 @@
     keepTheme(color);
   });
 
-  // Every 30 seconds, and every 3 while something runs.
+  // Every 30 seconds, and every 3 while something is under way.
   $effect(() => {
-    const t = setInterval(() => void otto.load(), otto.running ? 3000 : 30000);
+    const t = setInterval(() => void otto.load(), otto.busy ? 3000 : 30000);
     return () => clearInterval(t);
   });
 
