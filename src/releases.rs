@@ -7,10 +7,16 @@
 //! For the sites the server builds itself, it also reads the newest commits
 //! on main, since a build takes the newest one.
 //!
-//! otto sends no token, except for the apps listed as private: it reads each
-//! of those with a read-only one of its own. GitHub lets a server ask
-//! 60 times an hour without one. Each check asks once per 100 releases, so
-//! three apps with under 100 releases each, every ten minutes, is 18.
+//! For the others it finds out whether the repository has a Release workflow
+//! (`.github/workflows/release.yml`), which builds main on GitHub when it's
+//! started.
+//!
+//! otto sends no token to read releases, except for the apps listed as
+//! private: it reads each of those with a read-only one of its own. GitHub
+//! lets a server ask 60 times an hour without one. Each check asks once per
+//! 100 releases, so three apps with under 100 releases each, every ten
+//! minutes, is 18. The workflow is looked for with the build token, and
+//! without one only once an hour until it's there.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -33,6 +39,13 @@ const KEEP: usize = MOST_BUILDS as usize;
 
 /// Releases per page, the most GitHub gives.
 const PER_PAGE: usize = 100;
+
+/// The workflow that builds an app on GitHub, in every repository.
+pub const WORKFLOW: &str = "release.yml";
+
+/// Without the build token, a repository that has no Release workflow is
+/// asked again after this long.
+const WORKFLOW_EVERY_MS: i64 = 60 * 60 * 1000;
 
 /// Pages otto reads at most per check, so a huge repository can't use up
 /// GitHub's hourly allowance.
@@ -109,6 +122,11 @@ pub struct Check {
     pub releases: Vec<Release>,
     /// For a site the server builds, and kept the same way.
     pub main: Option<Main>,
+    /// Whether the repository has a Release workflow that can be started.
+    pub has_workflow: bool,
+    /// When otto last looked for that, in milliseconds since the epoch.
+    #[serde(skip)]
+    workflow_at: Option<i64>,
     /// When otto last asked, in milliseconds since the epoch.
     pub checked_at: Option<i64>,
     /// Why the last check failed, in words for the page.
@@ -121,7 +139,8 @@ pub struct Releases {
     http: reqwest::Client,
     api: Arc<str>,
     checks: Arc<RwLock<HashMap<String, Check>>>,
-    /// The tokens of the apps whose repositories are private.
+    /// The tokens of the apps whose repositories are private, and the one
+    /// that starts builds.
     tokens: Option<Tokens>,
 }
 
@@ -142,7 +161,7 @@ impl Releases {
         self
     }
 
-    /// Where the tokens for private repositories are.
+    /// Where the tokens are.
     pub fn tokens(&self) -> Option<&Tokens> {
         self.tokens.as_ref()
     }
@@ -183,6 +202,7 @@ impl Releases {
     /// Asks GitHub now and remembers the answer. When only main's commits
     /// can't be read, it still takes in the releases.
     pub async fn check(&self, app: &App) -> Check {
+        self.look_for_workflow(app).await;
         let (releases, main) = self.read(app).await;
         let mut checks = self.checks.write().unwrap_or_else(|e| e.into_inner());
         let check = checks.entry(app.name.clone()).or_default();
@@ -199,6 +219,65 @@ impl Releases {
             tracing::warn!(app = app.name, error, "release check failed");
         }
         check.clone()
+    }
+
+    /// Finds out whether `app` can be built on GitHub, if it's time to ask.
+    /// When GitHub doesn't say, what otto knew stays.
+    async fn look_for_workflow(&self, app: &App) {
+        if app.can_build {
+            return;
+        }
+        let token = self.tokens.as_ref().and_then(|t| t.build());
+        let known = self.get(&app.name);
+        let lately = known
+            .workflow_at
+            .is_some_and(|at| crate::now_ms() - at < WORKFLOW_EVERY_MS);
+        if token.is_none() && (known.has_workflow || lately) {
+            return;
+        }
+        if let Err(e) = self.check_workflow(app, token.as_ref()).await {
+            let error = format!("{e:#}");
+            tracing::warn!(
+                app = app.name,
+                error,
+                "couldn't look for a Release workflow"
+            );
+        }
+    }
+
+    /// Asks GitHub whether `app` has a Release workflow, with the build
+    /// token or without one, and remembers the answer.
+    pub async fn check_workflow(
+        &self,
+        app: &App,
+        token: Option<&GithubToken>,
+    ) -> anyhow::Result<bool> {
+        #[derive(Deserialize)]
+        struct GhWorkflow {
+            state: String,
+        }
+        let url = format!(
+            "{}/repos/{}/actions/workflows/{WORKFLOW}",
+            self.api, app.repo
+        );
+        let res = send(&self.http, &url, token).await;
+        let found = match res {
+            Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => Ok(false),
+            Ok(res) => {
+                let workflow = answered(res, app, token.is_some())?;
+                let workflow: GhWorkflow =
+                    workflow.json().await.context("reading GitHub's answer")?;
+                Ok(workflow.state == "active")
+            }
+            Err(e) => Err(e),
+        };
+        let mut checks = self.checks.write().unwrap_or_else(|e| e.into_inner());
+        let check = checks.entry(app.name.clone()).or_default();
+        check.workflow_at = Some(crate::now_ms());
+        if let Ok(found) = found {
+            check.has_workflow = found;
+        }
+        found
     }
 
     /// The app's releases and, for a site the server builds, main's newest
@@ -305,7 +384,7 @@ async fn fetch_page(
         "{api}/repos/{}/releases?per_page={PER_PAGE}&page={page}",
         app.repo
     );
-    let res = ask(http, &url, "application/vnd.github+json", app, token).await?;
+    let res = ask(http, &url, app, token).await?;
     res.json().await.context("reading GitHub's answer")
 }
 
@@ -337,7 +416,7 @@ async fn fetch_main(
         "{api}/repos/{}/commits?sha=main&per_page={COMMITS}",
         app.repo
     );
-    let res = ask(http, &url, "application/vnd.github+json", app, token).await?;
+    let res = ask(http, &url, app, token).await?;
     let all: Vec<GhCommit> = res.json().await.context("reading GitHub's answer")?;
     let newest = all
         .first()
@@ -374,26 +453,37 @@ fn commit_title(message: &str) -> String {
 async fn ask(
     http: &reqwest::Client,
     url: &str,
-    accept: &str,
     app: &App,
+    token: Option<&GithubToken>,
+) -> anyhow::Result<reqwest::Response> {
+    answered(send(http, url, token).await?, app, token.is_some())
+}
+
+/// Sends one request to GitHub's API.
+async fn send(
+    http: &reqwest::Client,
+    url: &str,
     token: Option<&GithubToken>,
 ) -> anyhow::Result<reqwest::Response> {
     let mut req = http.get(url);
     if let Some(token) = token {
         req = req.header(reqwest::header::AUTHORIZATION, token.header());
     }
-    let res = req
-        .header("accept", accept)
+    req.header("accept", "application/vnd.github+json")
         .header("x-github-api-version", "2022-11-28")
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .context("couldn't reach GitHub")?;
+        .context("couldn't reach GitHub")
+}
+
+/// GitHub's answer about `app`, or in words what it didn't like.
+fn answered(res: reqwest::Response, app: &App, token: bool) -> anyhow::Result<reqwest::Response> {
     let status = res.status();
-    if token.is_some() && status == reqwest::StatusCode::UNAUTHORIZED {
+    if token && status == reqwest::StatusCode::UNAUTHORIZED {
         anyhow::bail!("GitHub doesn't accept the token; it may have expired. Make a new one");
     }
-    if token.is_some() && status == reqwest::StatusCode::NOT_FOUND {
+    if token && status == reqwest::StatusCode::NOT_FOUND {
         anyhow::bail!(
             "the token can't read {}; give it that repository, with Contents set to Read-only",
             app.repo
@@ -401,6 +491,16 @@ async fn ask(
     }
     if status == reqwest::StatusCode::NOT_FOUND {
         anyhow::bail!("GitHub has no public repository {}", app.repo);
+    }
+    let says = |header: &str| res.headers().get(header).map(|v| v.as_bytes().to_owned());
+    let too_often =
+        says("retry-after").is_some() || says("x-ratelimit-remaining").is_some_and(|n| n == b"0");
+    if token && status == reqwest::StatusCode::FORBIDDEN && !too_often {
+        anyhow::bail!(
+            "the token isn't allowed to do that in {}; give it that repository and the \
+             permission otto asks for",
+            app.repo
+        );
     }
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
     {
@@ -566,6 +666,28 @@ mod tests {
         assert_eq!(releases.check(&app("website")).await.releases.len(), 1);
         // The fake refuses a token sent to a public repository.
         assert_eq!(releases.check(&app("slate")).await.releases.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_the_build_token_looks_for_a_workflow_once_an_hour() {
+        const TOKEN: &str = "github_pat_0123456789";
+        let gh = FakeGithub::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = Tokens::open(&dir.path().join("github-token"), Default::default());
+        let releases = Releases::new(reqwest::Client::new(), &gh.url).with_tokens(tokens.clone());
+        let slate = App::new("slate", "Nikhil-Paleti/slate");
+        assert!(!releases.check(&slate).await.has_workflow);
+        gh.add_workflow("Nikhil-Paleti/slate", TOKEN);
+        assert!(!releases.check(&slate).await.has_workflow, "not asked");
+
+        tokens.save_build(GithubToken::new(TOKEN).unwrap()).unwrap();
+        assert!(releases.check(&slate).await.has_workflow);
+        tokens.remove_build().unwrap();
+        assert!(releases.check(&slate).await.has_workflow, "remembered");
+
+        let mut site = App::new("site", "Nikhil-Paleti/slate");
+        site.can_build = true;
+        assert!(!releases.check(&site).await.has_workflow, "built here");
     }
 
     #[tokio::test]
