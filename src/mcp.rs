@@ -145,7 +145,9 @@ fn tools() -> Value {
                 (null until otto's first deploy of it), the newest release on GitHub, \
                 when otto last checked GitHub, and the app's last deploy. \
                 running_deploy is the id of the deploy under way, if any. shown_name is what \
-                the owner calls the app on otto's page.",
+                the owner calls the app on otto's page. main is the newest commit on main \
+                of a site the server builds itself, and running in it says where what \
+                runs is on main: newest, older or unknown.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": reads(false),
         },

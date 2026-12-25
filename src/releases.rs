@@ -4,6 +4,9 @@
 //! memory. GitHub's own list isn't newest first, so otto can't just take the
 //! first page.
 //!
+//! For the sites the server builds itself, it also reads the newest commits
+//! on main, since a build takes the newest one.
+//!
 //! otto sends no token, except for the apps listed as private: it reads each
 //! of those with a read-only one of its own. GitHub lets a server ask
 //! 60 times an hour without one. Each check asks once per 100 releases, so
@@ -51,11 +54,61 @@ pub struct Release {
     pub site: bool,
 }
 
+/// How many of main's newest commits otto reads: one page, the most GitHub
+/// gives.
+const COMMITS: usize = 100;
+
+/// A commit on main.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Commit {
+    /// What a build of it is called: `main-90aac0b`.
+    pub tag: String,
+    /// Its subject, or for a merged pull request, that one's title.
+    pub title: String,
+    /// When it went in, as GitHub wrote it (RFC 3339).
+    pub committed_at: Option<String>,
+}
+
+/// Where a build is on main.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Place {
+    /// It's the newest commit.
+    Newest,
+    /// It's one of the newest 100 commits, and newer ones came after it.
+    Older,
+    /// It's further back, or not on main at all.
+    Unknown,
+}
+
+/// The newest commits on an app's main branch.
+#[derive(Clone, Debug, Serialize)]
+pub struct Main {
+    pub newest: Commit,
+    /// Their full hashes, newest first.
+    #[serde(skip)]
+    hashes: Vec<String>,
+}
+
+impl Main {
+    /// Where the commit that `tag` was built from is.
+    pub fn place(&self, tag: &str) -> Place {
+        let hash = tag.strip_prefix("main-").unwrap_or(tag);
+        match self.hashes.iter().position(|h| h.starts_with(hash)) {
+            Some(0) => Place::Newest,
+            Some(_) => Place::Older,
+            None => Place::Unknown,
+        }
+    }
+}
+
 /// The last answer about one app.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Check {
     /// Newest first. Kept from the last good answer when a check fails.
     pub releases: Vec<Release>,
+    /// For a site the server builds, and kept the same way.
+    pub main: Option<Main>,
     /// When otto last asked, in milliseconds since the epoch.
     pub checked_at: Option<i64>,
     /// Why the last check failed, in words for the page.
@@ -109,30 +162,6 @@ impl Releases {
         Ok(token)
     }
 
-    /// The newest commit on `app`'s main branch: 40 hex digits.
-    pub async fn newest_commit(&self, app: &App) -> anyhow::Result<String> {
-        let token = self.token_for(app)?;
-        let url = format!("{}/repos/{}/commits/main", self.api, app.repo);
-        let sha = ask(
-            &self.http,
-            &url,
-            "application/vnd.github.sha",
-            app,
-            token.as_ref(),
-        )
-        .await?
-        .text()
-        .await
-        .context("reading GitHub's answer")?;
-        let sha = sha.trim();
-        anyhow::ensure!(
-            sha.len() == 40 && is_release_tag(&format!("main-{sha}")),
-            "GitHub didn't say what {}'s newest commit is",
-            app.repo
-        );
-        Ok(sha.to_owned())
-    }
-
     /// Whether `app`'s releases can be read, with `token` or without one,
     /// asked of GitHub.
     pub async fn can_read(&self, app: &App, token: Option<&GithubToken>) -> anyhow::Result<()> {
@@ -151,30 +180,45 @@ impl Releases {
             .unwrap_or_default()
     }
 
-    /// Asks GitHub now and remembers the answer.
+    /// Asks GitHub now and remembers the answer. When only main's commits
+    /// can't be read, it still takes in the releases.
     pub async fn check(&self, app: &App) -> Check {
-        let result = match self.token_for(app) {
-            Ok(token) => fetch(&self.http, &self.api, app, token.as_ref()).await,
-            Err(e) => Err(e),
-        };
+        let (releases, main) = self.read(app).await;
         let mut checks = self.checks.write().unwrap_or_else(|e| e.into_inner());
         let check = checks.entry(app.name.clone()).or_default();
         check.checked_at = Some(crate::now_ms());
-        match result {
-            Ok(releases) => {
+        let error = match (releases, main) {
+            (Ok(releases), main) => {
                 check.releases = releases;
-                check.error = None;
+                main.map(|main| check.main = main).err()
             }
-            Err(e) => {
-                tracing::warn!(
-                    app = app.name,
-                    error = format!("{e:#}"),
-                    "release check failed"
-                );
-                check.error = Some(format!("{e:#}"));
-            }
+            (Err(e), _) => Some(e),
+        };
+        check.error = error.map(|e| format!("{e:#}"));
+        if let Some(error) = &check.error {
+            tracing::warn!(app = app.name, error, "release check failed");
         }
         check.clone()
+    }
+
+    /// The app's releases and, for a site the server builds, main's newest
+    /// commits.
+    async fn read(
+        &self,
+        app: &App,
+    ) -> (anyhow::Result<Vec<Release>>, anyhow::Result<Option<Main>>) {
+        let token = match self.token_for(app) {
+            Ok(token) => token,
+            Err(e) => return (Err(e), Ok(None)),
+        };
+        let releases = fetch(&self.http, &self.api, app, token.as_ref()).await;
+        let main = match app.can_build && releases.is_ok() {
+            true => fetch_main(&self.http, &self.api, app, token.as_ref())
+                .await
+                .map(Some),
+            false => Ok(None),
+        };
+        (releases, main)
     }
 
     /// Checks every app now, then again as often as the settings say, for as
@@ -263,6 +307,66 @@ async fn fetch_page(
     );
     let res = ask(http, &url, "application/vnd.github+json", app, token).await?;
     res.json().await.context("reading GitHub's answer")
+}
+
+#[derive(Deserialize)]
+struct GhCommit {
+    sha: String,
+    commit: GhCommitText,
+}
+
+#[derive(Deserialize)]
+struct GhCommitText {
+    message: String,
+    committer: Option<GhCommitter>,
+}
+
+#[derive(Deserialize)]
+struct GhCommitter {
+    date: Option<String>,
+}
+
+/// The newest commits on the app's main branch.
+async fn fetch_main(
+    http: &reqwest::Client,
+    api: &str,
+    app: &App,
+    token: Option<&GithubToken>,
+) -> anyhow::Result<Main> {
+    let url = format!(
+        "{api}/repos/{}/commits?sha=main&per_page={COMMITS}",
+        app.repo
+    );
+    let res = ask(http, &url, "application/vnd.github+json", app, token).await?;
+    let all: Vec<GhCommit> = res.json().await.context("reading GitHub's answer")?;
+    let newest = all
+        .first()
+        .filter(|c| c.sha.len() == 40 && is_release_tag(&format!("main-{}", c.sha)))
+        .with_context(|| format!("GitHub didn't say what {}'s newest commit is", app.repo))?;
+    Ok(Main {
+        newest: Commit {
+            tag: format!("main-{}", &newest.sha[..7]),
+            title: commit_title(&newest.commit.message),
+            committed_at: newest
+                .commit
+                .committer
+                .as_ref()
+                .and_then(|c| c.date.clone()),
+        },
+        hashes: all.into_iter().map(|c| c.sha).collect(),
+    })
+}
+
+/// A commit's subject. GitHub's merge commits say only which pull request
+/// went in there, and that one's title under it.
+fn commit_title(message: &str) -> String {
+    let mut lines = message.lines().map(str::trim).filter(|l| !l.is_empty());
+    let subject = lines.next().unwrap_or_default();
+    let title = match subject.starts_with("Merge pull request #") {
+        true => lines.next().unwrap_or(subject),
+        false => subject,
+    };
+    title.chars().take(200).collect()
 }
 
 /// Asks GitHub's API about `app`, and says in words for the page what went
@@ -518,5 +622,71 @@ mod tests {
         assert_eq!(c.releases.len(), 2, "kept");
         assert!(c.error.unwrap().contains("public repository"));
         assert_eq!(releases.get("slate").releases[0].tag, "main-aaaaaaa");
+    }
+
+    #[tokio::test]
+    async fn reads_mains_newest_commits_for_a_site_the_server_builds() {
+        let gh = FakeGithub::start().await;
+        let releases = Releases::new(reqwest::Client::new(), &gh.url);
+        let hash = |c: &str| c.repeat(40);
+        gh.set_releases("Nikhil-Paleti/site", &[]);
+        gh.set_commits(
+            "Nikhil-Paleti/site",
+            &[
+                (
+                    &hash("c"),
+                    "Merge pull request #7 from Nikhil-Paleti/x\n\nA new photo",
+                ),
+                (&hash("b"), "Fix a link\n\nIt was broken."),
+                (&hash("a"), "Start"),
+            ],
+        );
+        let mut site = App::new("site", "Nikhil-Paleti/site");
+        assert!(releases.check(&site).await.main.is_none(), "not built here");
+
+        site.can_build = true;
+        let main = releases.check(&site).await.main.unwrap();
+        assert_eq!(main.newest.tag, "main-ccccccc");
+        assert_eq!(main.newest.title, "A new photo");
+        assert_eq!(
+            main.newest.committed_at.as_deref(),
+            Some("2026-12-17T12:00:00Z")
+        );
+        assert_eq!(main.place("main-ccccccc"), Place::Newest);
+        assert_eq!(main.place("main-aaaaaaa"), Place::Older);
+        assert_eq!(main.place(&format!("main-{}", hash("b"))), Place::Older);
+        assert_eq!(main.place("main-ddddddd"), Place::Unknown);
+
+        // Releases still come in when only the commits can't be read.
+        gh.set_releases("Nikhil-Paleti/site", &["main-aaaaaaa"]);
+        gh.set_commits("Nikhil-Paleti/site", &[]);
+        let check = releases.check(&site).await;
+        assert_eq!(check.releases.len(), 1);
+        assert!(check.error.unwrap().contains("newest commit"));
+
+        // Kept when a later check fails.
+        gh.fail("Nikhil-Paleti/site");
+        let check = releases.check(&site).await;
+        assert!(check.error.is_some());
+        assert_eq!(check.main.unwrap().newest.title, "A new photo");
+    }
+
+    #[test]
+    fn a_commit_goes_by_its_subject() {
+        for (message, title) in [
+            ("Fix a link", "Fix a link"),
+            ("Fix a link\n\nMore words", "Fix a link"),
+            (
+                "Merge pull request #7 from a/b\n\nA new photo",
+                "A new photo",
+            ),
+            (
+                "Merge pull request #7 from a/b",
+                "Merge pull request #7 from a/b",
+            ),
+            ("", ""),
+        ] {
+            assert_eq!(commit_title(message), title);
+        }
     }
 }

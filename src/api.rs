@@ -22,7 +22,7 @@ use crate::apps::{Added, App};
 use crate::auth::Caller;
 use crate::deploy::{Deploy, Kind, Line};
 use crate::error::{ApiError, ApiResult};
-use crate::releases::Release;
+use crate::releases::{Commit, Place, Release};
 use crate::token::{GithubToken, Tokens};
 
 /// GitHub is asked at most this often per app from the Refresh button.
@@ -47,6 +47,15 @@ async fn me(caller: Caller) -> Json<Caller> {
     Json(caller)
 }
 
+/// Main's newest commit, for a site the server builds.
+#[derive(Debug, Serialize)]
+pub struct MainView {
+    #[serde(flatten)]
+    newest: Commit,
+    /// Where what runs is on main; `null` while otto doesn't know what runs.
+    running: Option<Place>,
+}
+
 /// One app as the page shows it.
 #[derive(Debug, Serialize)]
 pub struct AppView {
@@ -69,6 +78,9 @@ pub struct AppView {
     token_saved: bool,
     /// Whether the server can build this app itself.
     can_build: bool,
+    /// Main's newest commit, which a build takes; `null` for an app the
+    /// server doesn't build, and until otto has read it.
+    main: Option<MainView>,
     /// What it was added as on otto's page; `null` for one set up by hand.
     added: Option<Added>,
     /// When the server built what runs now, if it did; `null` when that
@@ -99,6 +111,10 @@ pub(crate) async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
         Some(current) => state.deployer.built_at(&app.name, current).await?,
         None => None,
     };
+    let main = check.main.map(|main| MainView {
+        running: current.as_deref().map(|tag| main.place(tag)),
+        newest: main.newest,
+    });
     Ok(AppView {
         name: app.name.clone(),
         shown_name: app.shown_name.clone(),
@@ -115,6 +131,7 @@ pub(crate) async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
                 .tokens()
                 .is_some_and(|t| t.get(&app.name).is_some()),
         can_build: app.can_build,
+        main,
         added: app.added,
         built_at,
         last_deploy,
@@ -229,18 +246,15 @@ async fn build(
             app.shown_name
         )));
     }
-    let commit = state
-        .releases
-        .newest_commit(&app)
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    // Named like a release of the same commit.
-    let tag = format!("main-{}", &commit[..7]);
+    let check = state.releases.check(&app).await;
+    let tag = match (check.main, check.error) {
+        (Some(main), None) => main.newest.tag,
+        (_, error) => return Err(ApiError::BadRequest(error.unwrap_or_default())),
+    };
     if state.deployer.current(&app.name).as_deref() == Some(&tag) {
         return Err(ApiError::Conflict(format!(
-            "{} already runs main's newest commit, {}",
-            app.shown_name,
-            &commit[..7]
+            "{} already runs main's newest commit, {tag}",
+            app.shown_name
         )));
     }
     let id = state
@@ -509,7 +523,8 @@ mod tests {
             .make_private("Nikhil-Paleti/kite", "github_pat_0123456789");
         app.request_with(Method::PUT, "/api/apps/kite/github-token", Some(token), &[])
             .await;
-        app.github.set_head("Nikhil-Paleti/kite", COMMIT);
+        app.github
+            .set_commits("Nikhil-Paleti/kite", &[(COMMIT, "Fly higher")]);
         let (code, body) = app.post("/api/apps/kite/build", None).await;
         assert_eq!(code, StatusCode::ACCEPTED, "{body}");
         assert_eq!(body["kind"], "build");
@@ -522,10 +537,29 @@ mod tests {
         let (_, apps) = app.get("/api/apps").await;
         assert_eq!(apps[1]["current"], "main-abcdef1");
         assert!(apps[1]["built_at"].is_string() && apps[1]["can_build"] == true);
+        let main = &apps[1]["main"];
+        assert_eq!(
+            (&main["tag"], &main["title"]),
+            (&json!("main-abcdef1"), &json!("Fly higher"))
+        );
+        assert_eq!(main["running"], "newest");
         assert_eq!(apps[0]["can_build"], false);
+        assert_eq!(apps[0]["main"], json!(null));
 
         let (code, body) = app.post("/api/apps/kite/build", None).await;
         assert_eq!(code, StatusCode::CONFLICT, "{body}");
+
+        // Main moves on.
+        let newer = "c".repeat(40);
+        app.github.set_commits(
+            "Nikhil-Paleti/kite",
+            &[(&newer, "Land softly"), (COMMIT, "Fly higher")],
+        );
+        let kite = app.state.apps.get("kite").unwrap();
+        app.state.releases.check(&kite).await;
+        let main = async || app.get("/api/apps").await.1[1]["main"].clone();
+        assert_eq!(main().await["title"], "Land softly");
+        assert_eq!(main().await["running"], "older");
 
         // The release from before is older than what was built.
         let (_, body) = app
@@ -537,6 +571,7 @@ mod tests {
         assert_eq!(body["kind"], "rollback", "{body}");
         app.wait_for_end(body["id"].as_i64().unwrap()).await;
         assert_eq!(app.get("/api/apps").await.1[1]["built_at"], json!(null));
+        assert_eq!(main().await["running"], "unknown", "not on main");
     }
 
     #[tokio::test]
