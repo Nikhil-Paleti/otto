@@ -7,6 +7,9 @@
 //! - `PUT /api/apps/{app}/github-token` with `{"token": "github_pat_..."}`: check
 //!   a private app's token and keep it.
 //! - `DELETE /api/apps/{app}/github-token`: forget it.
+//! - `GET /api/build-token`: whether otto has the token that starts builds on
+//!   GitHub; `PUT` with `{"token": "github_pat_..."}` keeps one, `DELETE`
+//!   forgets it.
 //! - `GET /api/deploys?app=slate&limit=50&before=120`: the history, newest
 //!   first, from before deploy 120.
 //! - `GET /api/deploys/{id}?after=12`: one deploy and its log lines after line 12.
@@ -39,6 +42,12 @@ pub fn routes() -> Router<AppState> {
             "/api/apps/{app}/github-token",
             put(save_token).delete(remove_token),
         )
+        .route(
+            "/api/build-token",
+            get(build_token)
+                .put(save_build_token)
+                .delete(remove_build_token),
+        )
         .route("/api/deploys", get(history))
         .route("/api/deploys/{id}", get(one_deploy))
 }
@@ -54,6 +63,16 @@ pub struct MainView {
     newest: Commit,
     /// Where what runs is on main; `null` while otto doesn't know what runs.
     running: Option<Place>,
+}
+
+/// For an app whose repository has a Release workflow, whether otto can start
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubBuild {
+    Ready,
+    /// otto has no build token.
+    NeedsToken,
 }
 
 /// One app as the page shows it.
@@ -78,6 +97,8 @@ pub struct AppView {
     token_saved: bool,
     /// Whether the server can build this app itself.
     can_build: bool,
+    /// Whether GitHub can build it when otto asks.
+    github_build: Option<GithubBuild>,
     /// Main's newest commit, which a build takes; `null` for an app the
     /// server doesn't build, and until otto has read it.
     main: Option<MainView>,
@@ -131,6 +152,12 @@ pub(crate) async fn view(state: &AppState, name: &str) -> ApiResult<AppView> {
                 .tokens()
                 .is_some_and(|t| t.get(&app.name).is_some()),
         can_build: app.can_build,
+        github_build: check.has_workflow.then(|| {
+            match state.releases.tokens().and_then(|t| t.build()) {
+                Some(_) => GithubBuild::Ready,
+                None => GithubBuild::NeedsToken,
+            }
+        }),
         main,
         added: app.added,
         built_at,
@@ -319,6 +346,51 @@ async fn remove_token(
     Ok(Json(view(&state, &app.name).await?))
 }
 
+#[derive(Serialize)]
+struct BuildToken {
+    /// Never the token, or any part of it.
+    saved: bool,
+}
+
+fn tokens(state: &AppState) -> ApiResult<&Tokens> {
+    let missing = || ApiError::BadRequest("otto has nowhere to keep tokens".into());
+    state.releases.tokens().ok_or_else(missing)
+}
+
+async fn build_token(_: Caller, State(state): State<AppState>) -> ApiResult<Json<BuildToken>> {
+    let saved = tokens(&state)?.build().is_some();
+    Ok(Json(BuildToken { saved }))
+}
+
+/// Keeps the token that starts builds once GitHub knows it, and looks with it
+/// for each app's Release workflow. GitHub has no way to ask what a token may
+/// do, so one that can't start a build is only found out by the first.
+async fn save_build_token(
+    caller: Caller,
+    State(state): State<AppState>,
+    Json(body): Json<TokenBody>,
+) -> ApiResult<Json<BuildToken>> {
+    let tokens = tokens(&state)?;
+    let refused = |e: anyhow::Error| ApiError::BadRequest(format!("{e:#}"));
+    let token = GithubToken::new(&body.token).map_err(refused)?;
+    for app in state.apps.all().iter().filter(|app| !app.can_build) {
+        let found = state.releases.check_workflow(app, Some(&token)).await;
+        found.map_err(refused)?;
+    }
+    tokens.save_build(token)?;
+    tracing::info!(user = caller.user, "build token saved");
+    Ok(Json(BuildToken { saved: true }))
+}
+
+async fn remove_build_token(
+    caller: Caller,
+    State(state): State<AppState>,
+) -> ApiResult<Json<BuildToken>> {
+    tokens(&state)?.remove_build()?;
+    tracing::info!(user = caller.user, "build token removed");
+    Ok(Json(BuildToken { saved: false }))
+}
+
 #[derive(Deserialize)]
 struct HistoryQuery {
     app: Option<String>,
@@ -504,6 +576,79 @@ mod tests {
         let error = body["check_error"].as_str().unwrap();
         assert!(error.starts_with("My kite's repository"), "{error}");
         assert!(error.contains("needs a GitHub token"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn keeps_a_build_token_and_never_shows_it() {
+        const TOKEN: &str = "github_pat_0123456789";
+        let app = TestApp::new().await;
+        app.github.add_workflow("Nikhil-Paleti/slate", TOKEN);
+        let put = |token: &str| {
+            let body = Some(json!({ "token": token }));
+            app.request_with(Method::PUT, "/api/build-token", body, &[])
+        };
+        let builds = async || {
+            let apps = app.get("/api/apps").await.1;
+            assert!(!apps.to_string().contains("github_pat"), "{apps}");
+            (
+                apps[0]["github_build"].clone(),
+                apps[1]["github_build"].clone(),
+            )
+        };
+        assert_eq!(builds().await, (json!(null), json!(null)), "not asked yet");
+        app.post("/api/apps/slate/refresh", None).await;
+        app.post("/api/apps/kite/refresh", None).await;
+        assert_eq!(builds().await, (json!("needs_token"), json!(null)));
+
+        for bad in ["ghp_01234567890123456789", "github_pat_wrong00000"] {
+            let (code, body) = put(bad).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+            assert!(!body.to_string().contains(bad), "{body}");
+        }
+        assert_eq!(app.get("/api/build-token").await.1, json!({"saved": false}));
+
+        assert_eq!(put(TOKEN).await, (StatusCode::OK, json!({"saved": true})));
+        assert_eq!(app.get("/api/build-token").await.1, json!({"saved": true}));
+        assert_eq!(builds().await, (json!("ready"), json!(null)));
+
+        let (code, body) = app
+            .request_with(Method::DELETE, "/api/build-token", None, &[])
+            .await;
+        assert_eq!((code, body), (StatusCode::OK, json!({"saved": false})));
+        assert_eq!(builds().await.0, json!("needs_token"));
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_in_a_browser_reaches_the_build_token() {
+        use crate::testutil::{OWNER, PROXY_SECRET};
+        let app = TestApp::with_proxy().await;
+        app.github
+            .add_workflow("Nikhil-Paleti/slate", "github_pat_0123456789");
+        let as_via = |via| {
+            [
+                ("x-auth-user", OWNER),
+                ("x-auth-via", via),
+                ("x-otto-proxy-secret", PROXY_SECRET),
+            ]
+        };
+        for method in [Method::GET, Method::PUT, Method::DELETE] {
+            let body = (method == Method::PUT).then(|| json!({"token": "github_pat_0123456789"}));
+            for via in ["token", "oauth"] {
+                let (code, _) = app
+                    .request_with(
+                        method.clone(),
+                        "/api/build-token",
+                        body.clone(),
+                        &as_via(via),
+                    )
+                    .await;
+                assert!(code.is_client_error(), "{method} {via}: {code}");
+            }
+            let (code, _) = app
+                .request_with(method, "/api/build-token", body, &as_via("session"))
+                .await;
+            assert_eq!(code, StatusCode::OK);
+        }
     }
 
     #[tokio::test]

@@ -1,13 +1,19 @@
-//! The GitHub tokens for apps whose repositories are private, one for each
-//! app. The owner pastes one on otto's page; otto checks it with GitHub and
-//! keeps it in a file only otto can read, next to its database:
-//! `github-token-website` for website. After that nothing shows it again:
-//! the API says only whether there is one. The install script reads the same
-//! file to download the app's releases.
+//! The GitHub tokens otto keeps: one for each app whose repository is private,
+//! to read it, and one that starts builds on GitHub.
+//!
+//! The owner pastes each one on otto's page; otto checks it with GitHub and
+//! keeps it in a file only otto can read, next to its database. After that
+//! nothing shows it again: the API says only whether there is one.
+//!
+//! A private app's is in `github-token-website`, for website. The install
+//! script reads the same file to download the app's releases.
 //!
 //! An otto from before kept one token for all of them in `github-token`. An
 //! app with none of its own still uses that. The first time a token is saved
 //! or removed, each such app gets a copy of its own and that file goes.
+//!
+//! The one that starts builds is in `github-build-token`, for every app the
+//! owner picked on GitHub, and nothing but otto reads it.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -97,6 +103,26 @@ impl Tokens {
         let _held = self.files.lock().unwrap_or_else(|e| e.into_inner());
         self.split_shared()?;
         delete(&own_path(&self.path, app))
+    }
+
+    /// The token that starts builds on GitHub.
+    pub fn build(&self) -> Option<GithubToken> {
+        let _held = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        read(&self.build_path()).flatten()
+    }
+
+    pub fn save_build(&self, token: GithubToken) -> anyhow::Result<()> {
+        let _held = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        write(&self.build_path(), &token)
+    }
+
+    pub fn remove_build(&self) -> anyhow::Result<()> {
+        let _held = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        delete(&self.build_path())
+    }
+
+    fn build_path(&self) -> PathBuf {
+        self.path.with_file_name("github-build-token")
     }
 
     /// Gives every app that uses the shared token a copy of its own, then
@@ -192,6 +218,27 @@ mod tests {
             assert!(bad.is_empty() || !e.to_string().contains(bad), "{e}");
         }
         assert!(!format!("{:?}", GithubToken::new(TOKEN).unwrap().header()).contains(TOKEN));
+    }
+
+    #[test]
+    fn keeps_the_build_token_apart_from_the_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("github-token");
+        let tokens = open(&path);
+        tokens.save_build(GithubToken::new(TOKEN).unwrap()).unwrap();
+        assert!(tokens.get("website").is_none(), "it reads no private app");
+        let file = dir.path().join("github-build-token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(open(&path).build().is_some(), "after a restart");
+        tokens.remove("website").unwrap();
+        assert!(tokens.build().is_some(), "goes only when it's removed");
+        tokens.remove_build().unwrap();
+        assert!(tokens.build().is_none() && !file.exists());
     }
 
     fn open(path: &Path) -> Tokens {

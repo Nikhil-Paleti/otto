@@ -36,6 +36,9 @@ type Private = Arc<Mutex<HashMap<String, String>>>;
 /// Each repository's commits on main, newest first: hash and message.
 type Commits = Arc<Mutex<HashMap<String, Vec<(String, String)>>>>;
 
+/// The repositories with a Release workflow, and the token that starts each.
+type Workflows = Arc<Mutex<HashMap<String, String>>>;
+
 /// GitHub's releases API for a few repositories, on a local port.
 #[derive(Clone)]
 pub struct FakeGithub {
@@ -43,6 +46,7 @@ pub struct FakeGithub {
     repos: Repos,
     private: Private,
     commits: Commits,
+    workflows: Workflows,
 }
 
 impl FakeGithub {
@@ -59,7 +63,28 @@ impl FakeGithub {
             });
             axum::Json(Value::Array(all.collect()))
         };
+        let workflows: Workflows = Arc::default();
+        let w = workflows.clone();
+        let workflow = move |UrlPath((owner, repo)): UrlPath<(String, String)>,
+                             headers: HeaderMap| async move {
+            // GitHub refuses a token it doesn't know, whatever it's asked.
+            let known = |t: &str| w.lock().unwrap().values().any(|k| k == t);
+            if headers
+                .get("authorization")
+                .is_some_and(|t| !known(t.to_str().unwrap()))
+            {
+                return (StatusCode::UNAUTHORIZED, axum::Json(json!({})));
+            }
+            match w.lock().unwrap().contains_key(&format!("{owner}/{repo}")) {
+                true => (StatusCode::OK, axum::Json(json!({ "state": "active" }))),
+                false => (StatusCode::NOT_FOUND, axum::Json(json!({}))),
+            }
+        };
         let router = Router::new()
+            .route(
+                "/repos/{owner}/{repo}/actions/workflows/release.yml",
+                get(workflow),
+            )
             .route("/repos/{owner}/{repo}/releases", get(releases))
             .route("/repos/{owner}/{repo}/commits", get(list))
             .with_state((repos.clone(), private.clone()));
@@ -71,7 +96,16 @@ impl FakeGithub {
             repos,
             private,
             commits,
+            workflows,
         }
+    }
+
+    /// The repository has a Release workflow, which `token` starts.
+    pub fn add_workflow(&self, repo: &str, token: &str) {
+        self.workflows
+            .lock()
+            .unwrap()
+            .insert(repo.into(), format!("Bearer {token}"));
     }
 
     /// The repository's commits on main, newest first: hash and message.
