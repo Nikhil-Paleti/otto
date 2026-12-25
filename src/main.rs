@@ -198,10 +198,16 @@ async fn main() -> anyhow::Result<()> {
         .with_tokens(otto::token::Tokens::open(&path, sharing));
     let apps = apps.with_added(args.state_dir.join("apps"));
     releases.spawn_poller(apps.clone(), settings.clone());
+    let builds = otto::building::Builds::new(releases.clone(), deployer.clone());
+    let building = builds.resume(&apps).await?;
+    if building > 0 {
+        tracing::info!(building, "following the builds on GitHub again");
+    }
     let state = otto::AppState {
         apps,
         releases,
         deployer,
+        builds,
         settings,
     };
     let login = otto::web::LoginPages {

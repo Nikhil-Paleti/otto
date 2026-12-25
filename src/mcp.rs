@@ -37,13 +37,14 @@ const INVALID_PARAMS: i64 = -32602;
 
 /// What the server tells a model when it connects.
 const INSTRUCTIONS: &str = "otto deploys the owner's apps to their server from each app's \
-GitHub releases (tags like main-90aac0b, one per commit on main); a release marked site is a \
+GitHub releases (tags like main-90aac0b, after the commit on main each was built from); a release marked site is a \
 static site's files, not a program. A deploy of kind build is one where the server built main's \
-newest commit itself. Through MCP otto only \
+newest commit itself; one with a build_url had GitHub build it first. Through MCP otto only \
 reads: list_apps shows what each app runs and the newest release GitHub has, get_app lists \
 an app's releases, deploy_history and get_deploy show past and running deploys with their \
-logs, and check_github asks GitHub again. You can't deploy or roll back from here; the owner \
-does that on otto's page. A deploy's status is running, ok, rolled_back (the new version \
+logs, and check_github asks GitHub again. You can't build, deploy or roll back from here; the owner \
+does that on otto's page. A deploy's status is building (GitHub builds it; nothing has changed \
+on the server yet), running, ok, rolled_back (the new version \
 didn't come up and the old one is back), broken (putting the old one back failed too: tell \
 the owner), refused (nothing changed), build_failed (nothing changed), failed or interrupted.";
 
@@ -144,7 +145,7 @@ fn tools() -> Value {
             "description": "Every app otto deploys: the release the server runs \
                 (null until otto's first deploy of it), the newest release on GitHub, \
                 when otto last checked GitHub, and the app's last deploy. \
-                running_deploy is the id of the deploy under way, if any. shown_name is what \
+                running_deploy is the id of the deploy that changes the server now, if any. shown_name is what \
                 the owner calls the app on otto's page. main is the newest commit on main \
                 of a site the server builds itself, and running in it says where what \
                 runs is on main: newest, older or unknown.",
@@ -397,7 +398,12 @@ mod tests {
         let r = rpc(&app, "initialize", json!({"protocolVersion": "2025-03-26"})).await;
         assert_eq!(r["protocolVersion"], "2025-03-26");
         assert_eq!(r["serverInfo"]["name"], "otto");
-        assert!(r["instructions"].as_str().unwrap().contains("can't deploy"));
+        assert!(
+            r["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("can't build, deploy")
+        );
         let r = rpc(&app, "initialize", json!({"protocolVersion": "2099-01-01"})).await;
         assert_eq!(r["protocolVersion"], super::PROTOCOL_VERSIONS[0]);
         assert_eq!(rpc(&app, "ping", json!({})).await, json!({}));

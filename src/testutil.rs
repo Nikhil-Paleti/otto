@@ -16,6 +16,7 @@ use tower::ServiceExt;
 
 use crate::apps::Apps;
 use crate::auth::{Auth, IdentityHeaders, ProxySecrets};
+use crate::building::Builds;
 use crate::db::Db;
 use crate::deploy::{Deploy, Deployer, Line};
 use crate::releases::Releases;
@@ -39,6 +40,9 @@ type Commits = Arc<Mutex<HashMap<String, Vec<(String, String)>>>>;
 /// The repositories with a Release workflow, and the token that starts each.
 type Workflows = Arc<Mutex<HashMap<String, String>>>;
 
+/// The runs otto started, oldest first: the repository, the run and its jobs.
+type Runs = Arc<Mutex<Vec<(String, Value, Value)>>>;
+
 /// GitHub's releases API for a few repositories, on a local port.
 #[derive(Clone)]
 pub struct FakeGithub {
@@ -47,6 +51,7 @@ pub struct FakeGithub {
     private: Private,
     commits: Commits,
     workflows: Workflows,
+    runs: Runs,
 }
 
 impl FakeGithub {
@@ -80,14 +85,17 @@ impl FakeGithub {
                 false => (StatusCode::NOT_FOUND, axum::Json(json!({}))),
             }
         };
+        let runs: Runs = Arc::default();
         let router = Router::new()
             .route(
                 "/repos/{owner}/{repo}/actions/workflows/release.yml",
                 get(workflow),
             )
             .route("/repos/{owner}/{repo}/releases", get(releases))
+            .route("/repos/{owner}/{repo}/releases/tags/{tag}", get(by_tag))
             .route("/repos/{owner}/{repo}/commits", get(list))
-            .with_state((repos.clone(), private.clone()));
+            .with_state((repos.clone(), private.clone()))
+            .merge(actions(workflows.clone(), runs.clone(), commits.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
@@ -97,7 +105,24 @@ impl FakeGithub {
             private,
             commits,
             workflows,
+            runs,
         }
+    }
+
+    /// How many builds otto has started.
+    pub fn builds(&self) -> usize {
+        self.runs.lock().unwrap().len()
+    }
+
+    /// How the newest build stands now: `running`, or how it ended.
+    pub fn set_build(&self, now: &str, jobs: Value) {
+        let mut runs = self.runs.lock().unwrap();
+        let (_, run, its_jobs) = runs.last_mut().unwrap();
+        (run["status"], run["conclusion"]) = match now {
+            "running" => (json!("in_progress"), Value::Null),
+            ended => (json!("completed"), json!(ended)),
+        };
+        *its_jobs = jobs;
     }
 
     /// The repository has a Release workflow, which `token` starts.
@@ -137,13 +162,112 @@ impl FakeGithub {
     }
 }
 
+/// GitHub's Actions API: starting a repository's Release workflow, and the
+/// runs. Everything needs the token that starts it.
+fn actions(workflows: Workflows, runs: Runs, commits: Commits) -> Router {
+    type Repo = UrlPath<(String, String)>;
+    let allowed = move |repo: &str, headers: &HeaderMap| {
+        assert_eq!(headers["x-github-api-version"], "2026-03-10");
+        let sent = headers["authorization"].to_str().unwrap();
+        workflows
+            .lock()
+            .unwrap()
+            .get(repo)
+            .is_some_and(|t| t == sent)
+    };
+    let no = || {
+        (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"message": "Not Found"})),
+        )
+    };
+    let (r, may) = (runs.clone(), allowed.clone());
+    let start = move |UrlPath((owner, repo)): Repo,
+                      headers: HeaderMap,
+                      axum::Json(body): axum::Json<Value>| async move {
+        let repo = format!("{owner}/{repo}");
+        if !may(&repo, &headers) {
+            return no();
+        }
+        assert_eq!(body, json!({ "ref": "main" }));
+        let sha = commits.lock().unwrap()[&repo][0].0.clone();
+        let mut runs = r.lock().unwrap();
+        let id = 1000 + runs.len();
+        let run = json!({"id": id, "status": "queued", "conclusion": null, "head_sha": sha});
+        runs.push((repo.clone(), run, json!([])));
+        let url = format!("https://github.com/{repo}/actions/runs/{id}");
+        (
+            StatusCode::OK,
+            axum::Json(json!({ "workflow_run_id": id, "html_url": url })),
+        )
+    };
+    let look = move |owner: String, repo: String, id: usize, headers: HeaderMap| {
+        let repo = format!("{owner}/{repo}");
+        let runs = runs.lock().unwrap();
+        let found = runs.get(id - 1000).filter(|(r, ..)| *r == repo);
+        found.filter(|_| allowed(&repo, &headers)).cloned()
+    };
+    let l = look.clone();
+    let one = move |UrlPath((o, r, id)): UrlPath<(String, String, usize)>, h: HeaderMap| async move {
+        l(o, r, id, h).map_or_else(no, |(_, run, _)| (StatusCode::OK, axum::Json(run)))
+    };
+    let jobs = move |UrlPath((o, r, id)): UrlPath<(String, String, usize)>, h: HeaderMap| async move {
+        look(o, r, id, h).map_or_else(no, |(_, _, jobs)| {
+            (StatusCode::OK, axum::Json(json!({ "jobs": jobs })))
+        })
+    };
+    Router::new()
+        .route(
+            "/repos/{owner}/{repo}/actions/workflows/release.yml/dispatches",
+            axum::routing::post(start),
+        )
+        .route("/repos/{owner}/{repo}/actions/runs/{id}", get(one))
+        .route("/repos/{owner}/{repo}/actions/runs/{id}/jobs", get(jobs))
+}
+
+/// One release by its tag. Any token reads a public repository's.
+async fn by_tag(
+    State((repos, _)): State<(Repos, Private)>,
+    UrlPath((owner, repo, tag)): UrlPath<(String, String, String)>,
+) -> (StatusCode, axum::Json<Value>) {
+    let tags = repos
+        .lock()
+        .unwrap()
+        .get(&format!("{owner}/{repo}"))
+        .cloned();
+    match tags.flatten().unwrap_or_default().contains(&tag) {
+        true => {
+            let published = "2026-12-17T23:59:30Z";
+            (
+                StatusCode::OK,
+                axum::Json(release(&owner, &repo, &tag, published)),
+            )
+        }
+        false => (StatusCode::NOT_FOUND, axum::Json(json!({}))),
+    }
+}
+
+/// A release as GitHub sends it, with both files.
+fn release(owner: &str, repo: &str, tag: &str, published: &str) -> Value {
+    json!({
+        "tag_name": tag,
+        "name": format!("Release {tag}"),
+        "draft": false,
+        "published_at": published,
+        "html_url": format!("https://github.com/{owner}/{repo}/releases/tag/{tag}"),
+        "assets": [
+            {"name": format!("{repo}-x86_64-linux-musl")},
+            {"name": format!("{repo}-x86_64-linux-musl.sha256")},
+        ],
+    })
+}
+
 async fn releases(
     State((repos, private)): State<(Repos, Private)>,
     headers: HeaderMap,
     UrlPath((owner, repo)): UrlPath<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> (StatusCode, axum::Json<Value>) {
-    let app = repo.clone();
     let needs = private
         .lock()
         .unwrap()
@@ -187,19 +311,7 @@ async fn releases(
         .into_iter()
         .skip(per_page * (page - 1))
         .take(per_page)
-        .map(|(t, published)| {
-            json!({
-                "tag_name": t,
-                "name": format!("Release {t}"),
-                "draft": false,
-                "published_at": published,
-                "html_url": format!("https://github.com/{owner}/{repo}/releases/tag/{t}"),
-                "assets": [
-                    {"name": format!("{app}-x86_64-linux-musl")},
-                    {"name": format!("{app}-x86_64-linux-musl.sha256")},
-                ],
-            })
-        })
+        .map(|(t, published)| release(&owner, &repo, &t, &published))
         .collect();
     (StatusCode::OK, axum::Json(Value::Array(list)))
 }
@@ -319,7 +431,16 @@ impl TestApp {
         let settings = SettingsStore::open(db.clone(), Settings::default())
             .await
             .unwrap();
+        let deployer = Deployer::new(
+            db,
+            vec![script.display().to_string()],
+            state_dir.clone(),
+            || Duration::from_secs(10),
+        )
+        .poll_every(Duration::from_millis(10));
+        let builds = Builds::new(releases.clone(), deployer.clone());
         let state = AppState {
+            builds: builds.poll_every(Duration::from_millis(10)),
             apps: "slate=Nikhil-Paleti/slate,kite=Nikhil-Paleti/kite"
                 .parse::<Apps>()
                 .unwrap()
@@ -331,10 +452,7 @@ impl TestApp {
                 .unwrap()
                 .with_added(state_dir.join("apps")),
             releases,
-            deployer: Deployer::new(db, vec![script.display().to_string()], state_dir, || {
-                Duration::from_secs(10)
-            })
-            .poll_every(Duration::from_millis(10)),
+            deployer,
             settings,
         };
         Self {
