@@ -68,18 +68,16 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
 /// secret, everything under `/api` also needs the owner signed in in a
 /// browser, `/mcp` needs the owner's agent, and writes must come from
 /// otto's own pages or from programs that aren't browsers.
-pub fn app(state: AppState, auth: auth::Auth, sign_out: Option<web::SignOutUrl>) -> Router {
-    let mut api = api::routes()
+pub fn app(state: AppState, auth: auth::Auth, login: web::LoginPages) -> Router {
+    let api = api::routes()
         .merge(adding::routes())
         .merge(settings::routes())
         .route("/api/config", get(web::config))
         .route_layer(axum::middleware::from_fn_with_state(
             auth.clone(),
             auth::identify,
-        ));
-    if let Some(url) = sign_out {
-        api = api.layer(Extension(url));
-    }
+        ))
+        .layer(Extension(login));
     let mcp = mcp::routes().route_layer(axum::middleware::from_fn_with_state(
         auth.clone(),
         auth::identify_agent,

@@ -295,7 +295,7 @@ impl TestApp {
             settings,
         };
         Self {
-            router: app(state.clone(), auth, None),
+            router: app(state.clone(), auth, Default::default()),
             github,
             state,
             dir,

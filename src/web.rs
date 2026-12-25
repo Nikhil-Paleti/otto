@@ -14,7 +14,7 @@ use axum::http::header::{self, HeaderName};
 use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
-use serde_json::{Value, json};
+use serde::Serialize;
 
 use crate::error::ApiError;
 
@@ -30,29 +30,31 @@ pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; 
      worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
      frame-ancestors 'none'";
 
-/// Where the web app's "Sign out" goes: the login service's sign-out page.
-/// otto has no login of its own, so it only knows this if it's told
-/// (`OTTO_SIGN_OUT_URL`); without it the app shows no Sign out.
-///
-/// An `http://` or `https://` address, or a path on this site (`/logout`).
-/// Anything else, like `javascript:`, is refused at startup.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignOutUrl(String);
-
-impl SignOutUrl {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+/// The login service's pages the web app links to. otto has no login of its
+/// own, so it only knows them if it's told, and shows no link to one it
+/// doesn't know.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LoginPages {
+    /// Where Sign out goes (`OTTO_SIGN_OUT_URL`).
+    pub sign_out_url: Option<PageUrl>,
+    /// Where the owner chooses which AI apps can sign in
+    /// (`OTTO_LOGIN_ADMIN_URL`).
+    pub login_admin_url: Option<PageUrl>,
 }
 
-impl std::str::FromStr for SignOutUrl {
+/// An `http://` or `https://` address, or a path on this site (`/logout`).
+/// Anything else, like `javascript:`, is refused at startup.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PageUrl(String);
+
+impl std::str::FromStr for PageUrl {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
         let s = s.trim();
         let bad = || {
             format!(
-                "{s:?} isn't a sign-out address: use https://… (or http://…), or a path on \
+                "{s:?} isn't a page's address: use https://… (or http://…), or a path on \
                  this site starting with /"
             )
         };
@@ -78,11 +80,10 @@ impl std::str::FromStr for SignOutUrl {
     }
 }
 
-/// What the web app needs to know about this server: for now, only where
-/// Sign out goes (`null` when it isn't set).
-pub async fn config(sign_out: Option<Extension<SignOutUrl>>) -> Json<Value> {
-    let url = sign_out.map(|Extension(u)| u.0);
-    Json(json!({ "sign_out_url": url }))
+/// What the web app needs to know about this server: the login service's
+/// pages, each `null` when it isn't set.
+pub async fn config(Extension(pages): Extension<LoginPages>) -> Json<LoginPages> {
+    Json(pages)
 }
 
 /// A file to serve.
@@ -175,8 +176,10 @@ fn not_built() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::Auth;
     use crate::testutil::TestApp;
     use axum::http::StatusCode;
+    use serde_json::json;
 
     fn files(path: &str) -> Option<Asset> {
         let (body, mime): (&[u8], &str) = match path {
@@ -267,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn sign_out_urls_must_be_web_addresses_or_paths_here() {
+    fn page_urls_must_be_web_addresses_or_paths_here() {
         for ok in [
             "https://login.example.com/",
             "https://login.example.com/logout?next=/",
@@ -275,7 +278,7 @@ mod tests {
             "/logout",
             " https://login.example.com ",
         ] {
-            assert!(ok.parse::<SignOutUrl>().is_ok(), "{ok}");
+            assert!(ok.parse::<PageUrl>().is_ok(), "{ok}");
         }
         for bad in [
             "",
@@ -289,24 +292,30 @@ mod tests {
             "https://a b",
             "ftp://login.example.com",
         ] {
-            assert!(bad.parse::<SignOutUrl>().is_err(), "{bad:?}");
+            assert!(bad.parse::<PageUrl>().is_err(), "{bad:?}");
         }
     }
 
     #[tokio::test]
-    async fn config_says_where_sign_out_goes_or_null() {
-        let app = TestApp::new().await;
+    async fn config_says_where_the_login_pages_are_or_null() {
+        let mut app = TestApp::new().await;
         let (status, body) = app.get("/api/config").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, json!({ "sign_out_url": null }));
+        assert_eq!(
+            body,
+            json!({ "sign_out_url": null, "login_admin_url": null })
+        );
 
-        let mut app = TestApp::new().await;
-        let url: SignOutUrl = "https://login.example.com/logout".parse().unwrap();
-        app.router = app.router.layer(Extension(url));
+        let admin = "https://login-admin.example.com/";
+        let pages = LoginPages {
+            login_admin_url: Some(admin.parse().unwrap()),
+            sign_out_url: Some("/logout".parse().unwrap()),
+        };
+        app.router = crate::app(app.state.clone(), Auth::Dev("n".into()), pages);
         let (_, body) = app.get("/api/config").await;
         assert_eq!(
             body,
-            json!({ "sign_out_url": "https://login.example.com/logout" })
+            json!({ "sign_out_url": "/logout", "login_admin_url": admin })
         );
     }
 

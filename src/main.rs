@@ -101,7 +101,12 @@ struct Args {
 
     /// Where the web app's Sign out goes: the login service's sign-out page.
     #[arg(long, env = "OTTO_SIGN_OUT_URL", value_name = "URL")]
-    sign_out_url: Option<otto::web::SignOutUrl>,
+    sign_out_url: Option<otto::web::PageUrl>,
+
+    /// The login service's admin page, where the owner chooses which AI apps
+    /// can sign in. Settings links to it.
+    #[arg(long, env = "OTTO_LOGIN_ADMIN_URL", value_name = "URL")]
+    login_admin_url: Option<otto::web::PageUrl>,
 
     /// Local development: skip login and treat every request as this user.
     /// Debug builds only; a release build has no such mode.
@@ -199,7 +204,11 @@ async fn main() -> anyhow::Result<()> {
         deployer,
         settings,
     };
-    let app = otto::app(state, auth, args.sign_out_url);
+    let login = otto::web::LoginPages {
+        sign_out_url: args.sign_out_url,
+        login_admin_url: args.login_admin_url,
+    };
+    let app = otto::app(state, auth, login);
 
     let listener = tokio::net::TcpListener::bind(args.addr)
         .await
