@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_deploys.sql"),
     include_str!("../migrations/002_builds.sql"),
     include_str!("../migrations/003_settings.sql"),
+    include_str!("../migrations/004_github_builds.sql"),
 ];
 
 /// Handle to the database, cheap to clone.

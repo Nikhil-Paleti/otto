@@ -246,7 +246,8 @@ echo "otto-install: started"
 pub async fn wait_for_end(d: &Deployer, id: i64) -> (Deploy, Vec<Line>) {
     for _ in 0..200 {
         let (deploy, lines) = d.get(id, 0).await.unwrap().unwrap();
-        if deploy.status != "running" && d.running() != Some(id) {
+        let going = ["building", "running"].contains(&deploy.status.as_str());
+        if !going && d.running() != Some(id) {
             return (deploy, lines);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
