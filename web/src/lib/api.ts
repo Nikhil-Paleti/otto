@@ -55,6 +55,9 @@ export const api = {
     call<AppView>('PUT', `/api/apps/${encodeURIComponent(app)}/github-token`, { token }),
   remove_token: (app: string) =>
     call<AppView>('DELETE', `/api/apps/${encodeURIComponent(app)}/github-token`),
+  build_token: () => call<{ saved: boolean }>('GET', '/api/build-token'),
+  save_build_token: (token: string) => call<{ saved: boolean }>('PUT', '/api/build-token', { token }),
+  remove_build_token: () => call<{ saved: boolean }>('DELETE', '/api/build-token'),
   /** Newest first; `before` is the id of the oldest one already here. */
   history: (limit = 30, { app, before }: { app?: string; before?: number } = {}) => {
     const q = new URLSearchParams({ limit: `${limit}` });

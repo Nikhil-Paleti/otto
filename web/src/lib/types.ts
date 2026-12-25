@@ -72,6 +72,8 @@ export interface AppView {
   token_saved: boolean;
   /** The server can build this app itself. */
   can_build: boolean;
+  /** Whether otto can have GitHub build this app; null when it has no Release workflow. */
+  github_build: 'ready' | 'needs_token' | null;
   /** Null for an app the server doesn't build, and until otto has read it. */
   main: Main | null;
   /** What it was added as on otto's page; null for one set up by hand. */

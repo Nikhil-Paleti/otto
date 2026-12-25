@@ -19,6 +19,8 @@ export class Otto {
   deploys = $state.raw<Deploy[]>([]);
   settings = $state.raw<Settings | null>(null);
   config = $state.raw<Config | null>(null);
+  /** Whether otto has the token that starts builds; null until it says. */
+  buildToken = $state<boolean | null>(null);
   user = $state<string | null>(null);
   /** Why the last look at otto didn't work. */
   problem = $state<string | null>(null);
@@ -75,15 +77,27 @@ export class Otto {
   /** What doesn't change on its own: asked for once. */
   async start(): Promise<void> {
     void this.load();
-    const [config, me, settings] = await Promise.allSettled([api.config(), api.me(), api.settings()]);
+    const [config, me, settings, token] = await Promise.allSettled([
+      api.config(),
+      api.me(),
+      api.settings(),
+      api.build_token(),
+    ]);
     if (config.status === 'fulfilled') this.config = config.value;
     if (me.status === 'fulfilled') this.user = me.value.user;
     if (settings.status === 'fulfilled') this.settings = settings.value;
+    if (token.status === 'fulfilled') this.buildToken = token.value.saved;
   }
 
   /** Puts in an app as the API just answered with it. */
   put(fresh: AppView): void {
     this.apps = this.apps?.map((a) => (a.name === fresh.name ? fresh : a)) ?? null;
+  }
+
+  /** The build token was saved or removed, which changes what every app can do. */
+  keepBuildToken({ saved }: { saved: boolean }): void {
+    this.buildToken = saved;
+    void this.load();
   }
 
   /** Asks GitHub about every app now. */

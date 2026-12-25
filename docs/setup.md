@@ -164,6 +164,15 @@ curl -s http://127.0.0.1:8003/healthz    # {"ok":true}
 The sudoers rule doesn't change. From then on, otto updates itself from
 its page.
 
+### Building on GitHub
+
+An app whose repository has slate's Release workflow gets **Build and
+deploy** on its page. otto starts the workflow with a GitHub token of its
+own, which you save once in Settings, GitHub. The link there opens GitHub's
+form filled in: pick the repositories to build, and leave Actions on Read
+and write. otto keeps it in `/var/lib/otto/github-build-token`. It can
+start, cancel and delete those repositories' runs, and it can't change code.
+
 ## 10. A static site
 
 `website` in the install script's table is nikhilpaleti.com: plain files
