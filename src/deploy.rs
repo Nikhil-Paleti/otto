@@ -15,8 +15,10 @@
 //! carries on while otto restarts, and otto picks it up again when it
 //! comes back. That is what lets otto install itself.
 //!
-//! One deploy runs at a time, across all apps.
+//! One deploy runs at a time, across all apps. A deploy that GitHub builds
+//! first (src/building.rs) waits for that without holding up the others.
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -36,6 +38,9 @@ use crate::now_ms;
 /// dozen; these only stop a runaway script from filling the disk.
 const MAX_LINES: i64 = 5000;
 const MAX_LINE: usize = 2000;
+/// Where the install's log starts in a deploy that GitHub built first. The
+/// lines before it say how the build went.
+const BUILD_LINES: i64 = 1000;
 /// How long the script may take to start the install's unit and return.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -52,6 +57,9 @@ pub struct Deploy {
     pub finished_at: Option<i64>,
     pub status: String,
     pub exit_code: Option<i64>,
+    /// The page of the run on GitHub that builds or built it, if otto
+    /// started one.
+    pub build_url: Option<String>,
 }
 
 /// One line the script printed.
@@ -128,24 +136,33 @@ impl Deployer {
     /// Picks up the deploy that was running when otto last stopped, as when
     /// otto installs itself: if its install left a folder, otto follows it
     /// to the end again. Any other deploy left running never started an
-    /// install otto can follow, so the page says it was interrupted. Returns
-    /// how many were picked up and how many marked.
+    /// install otto can follow, so the page says it was interrupted. One that
+    /// GitHub still builds is left alone. Returns how many were picked up and
+    /// how many marked.
     pub async fn resume(&self) -> anyhow::Result<(usize, usize)> {
         let running = self
             .db
             .call(|c| {
                 let mut stmt = c.prepare(&format!(
-                    "SELECT {COLUMNS} FROM deploys WHERE status = 'running' ORDER BY id DESC"
+                    "SELECT {COLUMNS} FROM deploys WHERE status = 'running' AND NOT {BUILDING} ORDER BY id DESC"
                 ))?;
                 let rows = stmt
-                    .query_map([], deploy_from_row)?
+                    .query_map([], |r| {
+                        let d = deploy_from_row(r)?;
+                        // Only what GitHub built has a time its install began.
+                        let (first, since) = match r.get("installing_at")? {
+                            Some(at) => (BUILD_LINES, at),
+                            None => (0, d.started_at),
+                        };
+                        Ok((d, first, since))
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             })
             .await?;
         let mut resumed = 0;
         let mut lost = Vec::new();
-        for d in running {
+        for (d, first, since) in running {
             let run = run_id(d.id, d.started_at);
             if resumed == 0 && self.run_dir(&run).is_dir() {
                 *self.busy.lock().unwrap_or_else(|e| e.into_inner()) = Some(d.id);
@@ -155,7 +172,7 @@ impl Deployer {
                     release = d.release,
                     "following a deploy again"
                 );
-                self.spawn_follow(d.id, run, d.started_at, d.app, d.release);
+                self.spawn_follow(d.id, run, since, first, d.app, d.release);
                 resumed += 1;
             } else {
                 lost.push(d.id);
@@ -208,6 +225,7 @@ impl Deployer {
                 "{release:?} isn't a release otto installs"
             )));
         }
+        self.free_of_builds(app).await?;
         {
             let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
             if busy.is_some() {
@@ -264,20 +282,160 @@ impl Deployer {
         let (app, release) = (app.to_owned(), release.to_owned());
         let run = run_id(id, started_at);
         tokio::spawn(async move {
-            match this.launch(id, kind, &app, &release, &run).await {
-                Ok(()) => this.spawn_follow(id, run, started_at, app, release),
+            match this.launch(id, kind, 0, &app, &release, &run).await {
+                Ok(()) => this.spawn_follow(id, run, started_at, 0, app, release),
                 Err((status, code)) => this.end(id, &app, &release, status, code).await,
             }
         });
         Ok(id)
     }
 
+    /// The deploys that GitHub builds now, each with its run's id.
+    pub async fn builds(&self) -> anyhow::Result<Vec<(Deploy, i64)>> {
+        self.db
+            .call(|c| {
+                let mut stmt =
+                    c.prepare(&format!("SELECT {COLUMNS} FROM deploys WHERE {BUILDING}"))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((deploy_from_row(r)?, r.get("github_run")?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// Refuses while GitHub builds `app`: that build goes live by itself, over
+    /// anything put live in the meantime.
+    pub async fn free_of_builds(&self, app: &str) -> ApiResult<()> {
+        match self.builds().await?.iter().any(|(d, _)| d.app == app) {
+            true => Err(ApiError::Conflict(format!(
+                "GitHub is building {app}, and otto deploys it when it's ready; to stop that, \
+                 cancel the build on GitHub"
+            ))),
+            false => Ok(()),
+        }
+    }
+
+    /// Writes down a deploy that GitHub has just started building. Returns
+    /// its id and when it started.
+    pub async fn start_build(
+        &self,
+        app: &str,
+        release: &str,
+        run: i64,
+        url: &str,
+        user: &str,
+    ) -> anyhow::Result<(i64, i64)> {
+        let started_at = now_ms();
+        let current = self.current(app);
+        tracing::info!(app, release, run, user, "build started on GitHub");
+        let (app, release) = (app.to_owned(), release.to_owned());
+        let (url, user) = (url.to_owned(), user.to_owned());
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO deploys (app, release, previous, kind, by_user, started_at, \
+                     status, github_run, github_run_url) \
+                     VALUES (?1, ?2, ?3, 'deploy', ?4, ?5, 'running', ?6, ?7)",
+                    params![app, release, current, user, started_at, run, url],
+                )?;
+                Ok((c.last_insert_rowid(), started_at))
+            })
+            .await
+    }
+
+    /// Says which release a deploy that GitHub builds is of.
+    pub async fn set_release(&self, id: i64, release: &str) -> anyhow::Result<()> {
+        let release = release.to_owned();
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "UPDATE deploys SET release = ?2 WHERE id = ?1 AND release <> ?2",
+                    params![id, release],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Installs what GitHub built, once no other deploy runs, and follows it
+    /// to the end.
+    pub async fn install_build(&self, id: i64, app: &str, release: &str) {
+        while !self.take(id) {
+            tokio::time::sleep(self.poll).await;
+        }
+        let (since, current) = (now_ms(), self.current(app));
+        let started_at = self
+            .db
+            .call(move |c| {
+                Ok(c.query_row(
+                    "UPDATE deploys SET installing_at = ?2, previous = COALESCE(?3, previous) \
+                     WHERE id = ?1 RETURNING started_at",
+                    params![id, since, current],
+                    |r| r.get(0),
+                )?)
+            })
+            .await;
+        let started = match started_at {
+            Ok(started_at) => {
+                let run = run_id(id, started_at);
+                let launched = self.launch(id, Kind::Deploy, BUILD_LINES, app, release, &run);
+                launched.await.map(|()| run)
+            }
+            Err(e) => {
+                self.say_next(id, &format!("otto couldn't start the install: {e:#}"))
+                    .await;
+                Err(("failed", None))
+            }
+        };
+        match started {
+            Ok(run) => {
+                self.spawn_follow(id, run, since, BUILD_LINES, app.into(), release.into());
+            }
+            Err((status, code)) => self.end(id, app, release, status, code).await,
+        }
+    }
+
+    /// Makes this the deploy that runs now, unless another does.
+    fn take(&self, id: i64) -> bool {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        *busy.get_or_insert(id) == id
+    }
+
+    /// Ends a deploy whose build didn't come to anything. Nothing changed.
+    pub async fn build_failed(&self, id: i64, why: &str) {
+        self.say_next(id, why).await;
+        let failed = self.finish(id, "refused", Some(BUILD_FAILED as i32)).await;
+        if let Err(e) = failed {
+            tracing::error!(
+                id,
+                error = format!("{e:#}"),
+                "couldn't record a failed build"
+            );
+        }
+        tracing::info!(id, why, "build failed");
+    }
+
+    /// Every line of a deploy's log so far.
+    pub async fn said(&self, id: i64) -> HashSet<String> {
+        let lines = self.get(id, 0).await.ok().flatten().map(|(_, lines)| lines);
+        let lines = lines.unwrap_or_default().into_iter();
+        lines.map(|line| line.text).collect()
+    }
+
+    /// Adds a line to a deploy's log.
+    pub async fn say_next(&self, id: i64, text: &str) {
+        self.say(id, self.last_seq(id).await + 1, text).await;
+    }
+
     /// Runs the script, which starts the install and returns. Its output
-    /// goes into the log only when it didn't start one, to say why.
+    /// goes into the log, after line `first`, only when it didn't start one,
+    /// to say why.
     async fn launch(
         &self,
         id: i64,
         kind: Kind,
+        first: i64,
         app: &str,
         release: &str,
         run: &str,
@@ -289,7 +447,7 @@ impl Deployer {
         let output = match self.run(&args).await {
             Ok(output) => output,
             Err(why) => {
-                self.say(id, 1, &why).await;
+                self.say(id, first + 1, &why).await;
                 return Err(("failed", None));
             }
         };
@@ -302,7 +460,7 @@ impl Deployer {
             for line in String::from_utf8_lossy(text).lines() {
                 seq += 1;
                 if seq <= MAX_LINES {
-                    self.say(id, seq, line).await;
+                    self.say(id, first + seq, line).await;
                 }
             }
         }
@@ -346,28 +504,37 @@ impl Deployer {
     }
 
     /// Follows a started install in the background until it ends.
-    fn spawn_follow(&self, id: i64, run: String, started_at: i64, app: String, release: String) {
+    fn spawn_follow(
+        &self,
+        id: i64,
+        run: String,
+        since: i64,
+        first: i64,
+        app: String,
+        release: String,
+    ) {
         let this = self.clone();
         tokio::spawn(async move {
-            let (status, code) = this.follow(id, &run, started_at, &app, &release).await;
+            let (status, code) = this.follow(id, &run, since, first, &app, &release).await;
             this.end(id, &app, &release, status, code).await;
         });
     }
 
     /// Copies the install's log into the deploy's lines as it grows, until
-    /// its result appears or the deploy runs out of time. Line n of the log
-    /// is line n of the deploy, so after a restart otto adds only what it
-    /// hadn't seen.
+    /// its result appears or it takes too long, counted from `since`. Line n
+    /// of the log is line `first` + n of the deploy, so after a restart otto
+    /// adds only what it hadn't seen.
     async fn follow(
         &self,
         id: i64,
         run: &str,
-        started_at: i64,
+        since: i64,
+        first: i64,
         app: &str,
         release: &str,
     ) -> (&'static str, Option<i32>) {
         let dir = self.run_dir(run);
-        let seen = self.last_seq(id).await;
+        let seen = self.last_seq(id).await - first;
         let mut log = LogReader::default();
         loop {
             // The result is written after the log is complete, so look for
@@ -378,14 +545,14 @@ impl Deployer {
                     for text in lines {
                         log.count += 1;
                         if log.count > seen && log.count <= MAX_LINES {
-                            self.say(id, log.count, &text).await;
+                            self.say(id, first + log.count, &text).await;
                         }
                     }
                     None
                 }
                 Err(e) => Some(e.to_string()),
             };
-            let next = log.count.max(seen) + 1;
+            let next = first + log.count.max(seen).max(0) + 1;
             if let Some(bytes) = result {
                 return match serde_json::from_slice::<RunResult>(&bytes) {
                     Ok(r) if r.app == app && r.release == release => {
@@ -407,7 +574,7 @@ impl Deployer {
                 };
             }
             let wait = (self.wait)();
-            if now_ms() >= started_at.saturating_add(wait.as_millis() as i64) {
+            if now_ms() >= since.saturating_add(wait.as_millis() as i64) {
                 let mut line = format!(
                     "otto stopped waiting for the install after {} minutes; check {app} on the server",
                     wait.as_secs() / 60
@@ -570,8 +737,11 @@ impl Deployer {
     }
 }
 
-const COLUMNS: &str =
-    "id, app, release, previous, kind, by_user, started_at, finished_at, status, exit_code, built";
+const COLUMNS: &str = "id, app, release, previous, kind, by_user, started_at, finished_at, \
+     status, exit_code, built, github_run, github_run_url, installing_at";
+
+/// The deploys that GitHub still builds.
+const BUILDING: &str = "(status = 'running' AND github_run IS NOT NULL AND installing_at IS NULL)";
 
 fn deploy_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Deploy> {
     let (mut kind, mut status): (String, String) = (r.get(4)?, r.get(8)?);
@@ -582,6 +752,11 @@ fn deploy_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Deploy> {
     // Stored as refused, since both changed nothing.
     if status == "refused" && exit_code == Some(BUILD_FAILED) {
         status = "build_failed".into();
+    }
+    // Stored as running, since it's under way.
+    let run: Option<i64> = r.get(11)?;
+    if status == "running" && run.is_some() && r.get::<_, Option<i64>>(13)?.is_none() {
+        status = "building".into();
     }
     Ok(Deploy {
         id: r.get(0)?,
@@ -594,6 +769,7 @@ fn deploy_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Deploy> {
         finished_at: r.get(7)?,
         status,
         exit_code,
+        build_url: r.get(12)?,
     })
 }
 
@@ -969,6 +1145,52 @@ mod tests {
         );
         let (gone, _) = d.get(lost, 0).await.unwrap().unwrap();
         assert_eq!(gone.status, "interrupted");
+    }
+
+    #[tokio::test]
+    async fn picks_up_the_install_of_what_github_built() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = deployer(&fake_script(dir.path(), "exit 0\n"), dir.path());
+        // GitHub took longer than otto waits for an install.
+        let (id, started_at) = d
+            .start_build("otto", "main-2222222", 7, "https://x", "n")
+            .await
+            .unwrap();
+        d.db.call(move |c| {
+            let sql = "UPDATE deploys SET started_at = started_at - 60000, installing_at = ?2 \
+                       WHERE id = ?1";
+            c.execute(sql, params![id, now_ms()])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        d.say_next(id, "==> Building main-2222222 on GitHub").await;
+        d.say(id, 1001, "==> Downloading").await;
+        let run = dir.path().join(format!("runs/{id}-{}", started_at - 60000));
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("log"), "==> Downloading\n").unwrap();
+
+        assert_eq!(d.resume().await.unwrap(), (1, 0));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            d.running(),
+            Some(id),
+            "the time for the install starts later"
+        );
+        std::fs::write(run.join("log"), "==> Downloading\n==> Done\n").unwrap();
+        let result = r#"{"app":"otto","release":"main-2222222","code":0}"#;
+        std::fs::write(run.join("result.json"), result).unwrap();
+        let (deploy, lines) = wait_for_end(&d, id).await;
+        assert_eq!(deploy.status, "ok");
+        assert_eq!(
+            texts(&lines),
+            [
+                "==> Building main-2222222 on GitHub",
+                "==> Downloading",
+                "==> Done"
+            ]
+        );
+        assert_eq!(lines[2].seq, 1002);
     }
 
     #[tokio::test]
