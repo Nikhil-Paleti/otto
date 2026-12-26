@@ -24,11 +24,8 @@ use crate::error::ApiError;
 struct Dist;
 
 /// Only otto's own files run, and the page can only talk to otto. The
-/// app is built to fit this: no inline scripts or styles, no CDNs. The one
-/// exception from elsewhere is confetti's holiday themes (trailing slash so
-/// lazy-loaded theme chunks under `/confetti/assets/` can load).
-pub const CSP: &str = "default-src 'self'; \
-     script-src 'self' https://nikhil-paleti.github.io/confetti/; style-src 'self'; \
+/// app is built to fit this: no inline scripts or styles, no CDNs.
+pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
      img-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; \
      worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
      frame-ancestors 'none'";
@@ -237,7 +234,7 @@ mod tests {
     fn every_page_is_locked_down() {
         let res = get("/");
         assert_eq!(header(&res, "content-security-policy"), CSP);
-        assert!(CSP.contains("script-src 'self' https://nikhil-paleti.github.io/confetti/;"));
+        assert!(CSP.contains("script-src 'self';"));
         assert!(!CSP.contains("unsafe"));
         assert_eq!(header(&res, "x-content-type-options"), "nosniff");
         assert_eq!(header(&res, "referrer-policy"), "no-referrer");
